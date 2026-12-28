@@ -116,6 +116,52 @@ pub fn count_open_neighbors(terrain: &[u8], x: u8, y: u8) -> u8 {
     count
 }
 
+/// Computes the exact 2D Chebyshev Distance Transform over a 50x50 room using two-pass
+/// `O(N)` Dynamic Programming.
+///
+/// Every wall and outer border tile (`x == 0 || y == 0 || x == 49 || y == 49`) has value `0`.
+/// Every interior walkable tile gets its Chebyshev distance to the nearest wall/border, so a
+/// tile with value `k` is the center of an unobstructed `(2k - 1) x (2k - 1)` buildable square.
+#[wasm_bindgen]
+pub fn distance_transform(terrain: &[u8]) -> Vec<u8> {
+    let mut dt = vec![0u8; GRID_LEN];
+    if terrain.len() != GRID_LEN {
+        return dt;
+    }
+
+    // Pass 1 (top-left -> bottom-right): propagate constraints from W, NW, N, NE.
+    for y in 1..ROOM_SIZE - 1 {
+        for x in 1..ROOM_SIZE - 1 {
+            let idx = y * ROOM_SIZE + x;
+            if is_wall(terrain, idx) {
+                continue;
+            }
+            let min_prev = dt[idx - 1]
+                .min(dt[idx - ROOM_SIZE - 1])
+                .min(dt[idx - ROOM_SIZE])
+                .min(dt[idx - ROOM_SIZE + 1]);
+            dt[idx] = min_prev.saturating_add(1);
+        }
+    }
+
+    // Pass 2 (bottom-right -> top-left): propagate constraints from E, SE, S, SW.
+    for y in (1..ROOM_SIZE - 1).rev() {
+        for x in (1..ROOM_SIZE - 1).rev() {
+            let idx = y * ROOM_SIZE + x;
+            if dt[idx] == 0 {
+                continue;
+            }
+            let min_next = dt[idx + 1]
+                .min(dt[idx + ROOM_SIZE + 1])
+                .min(dt[idx + ROOM_SIZE])
+                .min(dt[idx + ROOM_SIZE - 1]);
+            dt[idx] = dt[idx].min(min_next.saturating_add(1));
+        }
+    }
+
+    dt
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +237,38 @@ mod tests {
         set_wall(&mut terrain, 26, 25);
         set_wall(&mut terrain, 25, 26);
         assert_eq!(count_open_neighbors(&terrain, 25, 25), 2);
+    }
+
+    #[test]
+    fn distance_transform_matches_bruteforce_chebyshev_distance() {
+        let mut terrain = empty_room();
+        // Add asymmetric walls and isolated pillars to exercise every DP octant.
+        for y in 10..20 {
+            set_wall(&mut terrain, 15, y);
+        }
+        set_wall(&mut terrain, 30, 30);
+        set_wall(&mut terrain, 35, 12);
+
+        let dt = distance_transform(&terrain);
+
+        // Compare all 2,500 tiles against exact O(N^2) brute-force Chebyshev distance to nearest wall/border.
+        for y in 0..ROOM_SIZE {
+            for x in 0..ROOM_SIZE {
+                let idx = y * ROOM_SIZE + x;
+                let mut expected = ROOM_SIZE as u8;
+                for wy in 0..ROOM_SIZE {
+                    for wx in 0..ROOM_SIZE {
+                        let is_border = wx == 0 || wy == 0 || wx == ROOM_SIZE - 1 || wy == ROOM_SIZE - 1;
+                        if is_border || is_wall(&terrain, wy * ROOM_SIZE + wx) {
+                            let d = x.abs_diff(wx).max(y.abs_diff(wy)) as u8;
+                            if d < expected {
+                                expected = d;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(dt[idx], expected, "mismatch at ({x}, {y})");
+            }
+        }
     }
 }

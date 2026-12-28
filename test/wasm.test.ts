@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { minNeighborDistance } from "../src/room/survey";
-import { bfs_distances, count_open_neighbors, initWasm, ROOM_SIZE, UNREACHABLE } from "../src/wasm";
+import { bfs_distances, count_open_neighbors, distance_transform, initWasm, ROOM_SIZE, UNREACHABLE } from "../src/wasm";
 
 const WASM_PATH = path.resolve(import.meta.dirname, "../src/wasm/screeps_kernel_bg.wasm");
 
@@ -48,5 +48,17 @@ describe("Rust/WASM terrain BFS kernel", () => {
     const distFromSpawn = bfs_distances(terrain, new Uint8Array([25, 20]));
     // Nearest open neighbor of (20, 20) from (25, 20) is (21, 20) at distance 4
     expect(minNeighborDistance(distFromSpawn, 20, 20)).toBe(4);
+  });
+
+  it("computes exact 2D Chebyshev distance transform over a 50x50 grid", () => {
+    const terrain = makeEmptyTerrain();
+    // Place a pillar right at the center (25, 25)
+    terrain[25 * ROOM_SIZE + 25] = 1;
+
+    const dt = distance_transform(terrain);
+    expect(dt[0]).toBe(0); // border
+    expect(dt[25 * ROOM_SIZE + 25]).toBe(0); // wall pillar
+    expect(dt[25 * ROOM_SIZE + 26]).toBe(1); // adjacent to pillar
+    expect(dt[12 * ROOM_SIZE + 12]).toBe(12); // 12 away from top/left borders, 13 from pillar
   });
 });

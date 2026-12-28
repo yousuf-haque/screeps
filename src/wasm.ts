@@ -26,4 +26,4 @@ export function initWasm(bytes?: WasmBytes | WebAssembly.Module): InitOutput {
   return instance;
 }
 
-export { bfs_distances, count_open_neighbors } from "./wasm/screeps_kernel.js";
+export { bfs_distances, count_open_neighbors, distance_transform } from "./wasm/screeps_kernel.js";
