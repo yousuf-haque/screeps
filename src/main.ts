@@ -1,15 +1,42 @@
-import { add, initWasm, sum_bytes } from "./wasm";
+import "./types";
+import { runSpawner } from "./economy/spawner";
+import { runWorkers } from "./economy/worker";
+import { surveyRoom } from "./room/survey";
+import { recordAndDrawTelemetry } from "./telemetry";
+import { initWasm } from "./wasm";
 
-let initialized = false;
+let booted = false;
+
+function cleanupDeadCreeps(): void {
+  for (const name of Object.keys(Memory.creeps)) {
+    if (!Game.creeps[name]) {
+      delete Memory.creeps[name];
+    }
+  }
+}
 
 export function loop(): void {
-  if (!initialized) {
-    const startCpu = Game.cpu.getUsed();
-    initWasm();
-    initialized = true;
+  const tickStart = Game.cpu.getUsed();
 
-    const check = add(2, 3) === 5 && sum_bytes(new Uint8Array([10, 20, 30])) === 60;
-    const initCpu = (Game.cpu.getUsed() - startCpu).toFixed(2);
-    console.log(`[boot] WASM ready in ${initCpu} CPU (self-check: ${check ? "ok" : "FAILED"})`);
+  if (!booted) {
+    initWasm();
+    booted = true;
+    const initCpu = (Game.cpu.getUsed() - tickStart).toFixed(2);
+    console.log(`[boot] WASM kernel ready in ${initCpu} CPU (tick ${Game.time})`);
+  }
+
+  cleanupDeadCreeps();
+
+  for (const room of Object.values(Game.rooms)) {
+    if (!room.controller?.my) continue;
+
+    const survey = surveyRoom(room);
+    const workers = room.find(FIND_MY_CREEPS, {
+      filter: (c) => c.memory.role === "worker",
+    });
+
+    const isSpawning = runSpawner(room, survey, workers.length);
+    const reports = runWorkers(room, survey, workers);
+    recordAndDrawTelemetry(room, survey, reports, isSpawning, Game.cpu.getUsed() - tickStart);
   }
 }

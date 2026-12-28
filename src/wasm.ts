@@ -1,5 +1,8 @@
 import { initSync, type InitOutput } from "./wasm/screeps_kernel.js";
 
+export const ROOM_SIZE = 50;
+export const UNREACHABLE = 255;
+
 type WasmBytes = ArrayBufferView | ArrayBuffer;
 
 // Screeps loads uploaded `.wasm` binary modules synchronously via `require()`.
@@ -23,4 +26,4 @@ export function initWasm(bytes?: WasmBytes | WebAssembly.Module): InitOutput {
   return instance;
 }
 
-export { add, sum_bytes } from "./wasm/screeps_kernel.js";
+export { bfs_distances, count_open_neighbors } from "./wasm/screeps_kernel.js";
