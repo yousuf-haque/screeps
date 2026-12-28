@@ -3,7 +3,7 @@ import { getBuildInfo } from "./buildInfo";
 import { runSpawner } from "./economy/spawner";
 import { runWorkers } from "./economy/worker";
 import { surveyRoom } from "./room/survey";
-import { recordAndDrawTelemetry } from "./telemetry";
+import { flushTelemetrySegment, recordAndDrawTelemetry } from "./telemetry";
 import { initWasm } from "./wasm";
 
 let booted = false;
@@ -29,6 +29,7 @@ export function loop(): void {
   }
 
   cleanupDeadCreeps();
+  flushTelemetrySegment();
 
   for (const room of Object.values(Game.rooms)) {
     if (!room.controller?.my) continue;

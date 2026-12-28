@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Live Economy Dashboard · Screeps</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <a href="./index.html">← all notes</a>
+      <span class="meta" id="top-meta">Segment 90 Telemetry · Loading…</span>
+    </header>
+
+    <main>
+      <div class="note-meta">
+        <span class="badge">Live Telemetry</span>
+        <span class="tag">#segment-90</span>
+        <span class="tag">#supply-chains</span>
+        <span class="tag">#observability</span>
+      </div>
+      <h1>Room Economy Dashboard</h1>
+      <p class="subtitle">
+        24/7 trailing telemetry stored inside Screeps <code>RawMemory.segments[90]</code> (1 snapshot every 100 ticks
+        ≈ 5 minutes, ~6 days in-game) and merged automatically into a local archive whenever you open this page.
+      </p>
+
+      <div class="controls">
+        <button class="tool active" data-range="all">All</button>
+        <button class="tool" data-range="6d">6 days</button>
+        <button class="tool" data-range="24h">24 hours</button>
+        <button class="tool" data-range="6h">6 hours</button>
+        <button class="tool" id="btn-refresh">Refresh from Screeps</button>
+        <span id="status-note" class="meta" style="font-family: var(--mono); font-size: 0.78rem; color: var(--muted);"></span>
+      </div>
+
+      <div id="warn-box" class="callout audit" style="display: none;"></div>
+
+      <div class="metric-cards" style="margin-bottom: 1.5rem;">
+        <div class="metric-card">
+          <div class="k">Room &amp; RCL</div>
+          <div class="v" id="kpi-rcl">—</div>
+        </div>
+        <div class="metric-card">
+          <div class="k">Harvest Rate</div>
+          <div class="v" id="kpi-harvest">—</div>
+        </div>
+        <div class="metric-card">
+          <div class="k">Walking Waste</div>
+          <div class="v" id="kpi-walk">—</div>
+        </div>
+        <div class="metric-card">
+          <div class="k">Workers / Spawn</div>
+          <div class="v" id="kpi-workers">—</div>
+        </div>
+        <div class="metric-card">
+          <div class="k">Avg CPU</div>
+          <div class="v" id="kpi-cpu">—</div>
+        </div>
+        <div class="metric-card">
+          <div class="k">Build SHA</div>
+          <div class="v" id="kpi-sha">—</div>
+        </div>
+      </div>
+
+      <div class="lab">
+        <div class="lab-header">
+          <span class="lab-title">1. Energy Harvest Rate (e/t) &amp; Deploy Markers</span>
+          <span class="badge" id="span-badge">0 snapshots</span>
+        </div>
+        <div class="legend">
+          <span><span class="dot seg-mine"></span>Harvest Rate (e/t, max 20 for 2 sources)</span>
+          <span><span class="dot" style="background: var(--accent);"></span>Vertical dashed line = new deploy SHA</span>
+        </div>
+        <div id="chart-harvest" class="chart-wrap"></div>
+      </div>
+
+      <div class="lab">
+        <div class="lab-header">
+          <span class="lab-title">2. Worker Time Allocation (Stacked %)</span>
+          <span class="badge">Goal: shrink red walking band</span>
+        </div>
+        <div class="legend">
+          <span><span class="dot seg-mine"></span>Mining</span>
+          <span><span class="dot seg-walk"></span>Walking (waste)</span>
+          <span><span class="dot seg-work"></span>Working / Upgrading</span>
+          <span><span class="dot" style="background: #94a3b8;"></span>Idle</span>
+        </div>
+        <div id="chart-time" class="chart-wrap"></div>
+      </div>
+
+      <div class="lab">
+        <div class="lab-header">
+          <span class="lab-title">3. CPU Usage (avg/tick) &amp; Spawn Utilization (%)</span>
+          <span class="badge">shard3 cap: 20 CPU</span>
+        </div>
+        <div class="legend">
+          <span><span class="dot seg-work"></span>Avg CPU / tick</span>
+          <span><span class="dot" style="background: #7c3aed;"></span>Spawn Utilization % (dashed)</span>
+        </div>
+        <div id="chart-cpu" class="chart-wrap"></div>
+      </div>
+
+      <h2>Recent Snapshots</h2>
+      <table class="clean">
+        <thead>
+          <tr>
+            <th>Tick</th>
+            <th>RCL</th>
+            <th>Workers</th>
+            <th>Harvest</th>
+            <th>Mine / Walk / Work / Idle</th>
+            <th>Spawn</th>
+            <th>CPU</th>
+            <th>Build</th>
+          </tr>
+        </thead>
+        <tbody id="recent-body">
+          <tr><td colspan="8" style="color: var(--muted);">Loading…</td></tr>
+        </tbody>
+      </table>
+    </main>
+
+    <script type="module">
+      // Row tuple: [tick, rcl, rclProgress, workers, harvestRate, minePct, walkPct, workPct, idlePct, spawnUtil, cpuAvg, sha]
+      const TICKS_PER_HOUR = 1125; // ~3.2s/tick on shard3
+      const RANGE_TICKS = {
+        "6h": 6 * TICKS_PER_HOUR,
+        "24h": 24 * TICKS_PER_HOUR,
+        "6d": 6 * 24 * TICKS_PER_HOUR,
+        all: Infinity,
+      };
+
+      let allRows = [];
+      let activeRange = "all";
+
+      function filterRows(rows, rangeKey) {
+        if (rows.length === 0 || rangeKey === "all") return rows;
+        const latestTick = rows[rows.length - 1][0];
+        const minTick = latestTick - RANGE_TICKS[rangeKey];
+        return rows.filter((r) => r[0] >= minTick);
+      }
+
+      function deployMarkers(rows) {
+        const markers = [];
+        for (let i = 1; i < rows.length; i++) {
+          if (rows[i][11] !== rows[i - 1][11]) {
+            markers.push({ idx: i, tick: rows[i][0], sha: rows[i][11] });
+          }
+        }
+        return markers;
+      }
+
+      function xPos(i, n, padL, plotW) {
+        if (n <= 1) return padL + plotW / 2;
+        return padL + (i / (n - 1)) * plotW;
+      }
+
+      function renderLineChart(containerId, rows, seriesList, yMaxFixed) {
+        const el = document.getElementById(containerId);
+        if (rows.length === 0) {
+          el.innerHTML = `<div class="chart-empty">No telemetry snapshots yet. After deploying, the bot flushes its first snapshot ~10 ticks after boot and every 100 ticks (~5 min) thereafter. Click <strong>Refresh from Screeps</strong> shortly.</div>`;
+          return;
+        }
+
+        const W = 720;
+        const H = 220;
+        const padL = 44;
+        const padR = 16;
+        const padT = 20;
+        const padB = 28;
+        const plotW = W - padL - padR;
+        const plotH = H - padT - padB;
+
+        const maxVal =
+          yMaxFixed ??
+          Math.max(
+            1,
+            ...seriesList.flatMap((s) => rows.map((r) => s.get(r))),
+          ) * 1.15;
+
+        const yPos = (val) => padT + plotH - (Math.max(0, Math.min(val, maxVal)) / maxVal) * plotH;
+
+        const gridLines = [0, 0.25, 0.5, 0.75, 1]
+          .map((f) => {
+            const v = maxVal * f;
+            const y = yPos(v);
+            return `
+              <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#e5e2da" stroke-width="1" />
+              <text x="${padL - 6}" y="${y + 4}" text-anchor="end" font-size="10" fill="#65605a" font-family="ui-monospace, monospace">${v.toFixed(v >= 10 ? 0 : 1)}</text>
+            `;
+          })
+          .join("");
+
+        const markers = deployMarkers(rows)
+          .map((m) => {
+            const x = xPos(m.idx, rows.length, padL, plotW);
+            return `
+              <line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + plotH}" stroke="#0f766e" stroke-dasharray="4 3" stroke-width="1.2" opacity="0.7" />
+              <text x="${x + 3}" y="${padT + 10}" font-size="9" fill="#0f766e" font-family="ui-monospace, monospace">${m.sha}</text>
+            `;
+          })
+          .join("");
+
+        const paths = seriesList
+          .map((s) => {
+            const pts = rows.map((r, i) => [xPos(i, rows.length, padL, plotW), yPos(s.scale ? s.scale(s.get(r), maxVal) : s.get(r))]);
+            if (pts.length === 1) {
+              return `<circle cx="${pts[0][0]}" cy="${pts[0][1]}" r="4.5" fill="${s.color}" />`;
+            }
+            const d = pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+            return `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2.2" ${s.dash ? `stroke-dasharray="${s.dash}"` : ""} />`;
+          })
+          .join("");
+
+        const firstTick = rows[0][0];
+        const lastTick = rows[rows.length - 1][0];
+        const xLabels = `
+          <text x="${padL}" y="${H - 6}" text-anchor="start" font-size="10" fill="#65605a" font-family="ui-monospace, monospace">t=${firstTick}</text>
+          <text x="${W - padR}" y="${H - 6}" text-anchor="end" font-size="10" fill="#65605a" font-family="ui-monospace, monospace">t=${lastTick}</text>
+        `;
+
+        el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${gridLines}${markers}${paths}${xLabels}</svg>`;
+      }
+
+      function renderStackedTimeChart(containerId, rows) {
+        const el = document.getElementById(containerId);
+        if (rows.length === 0) {
+          el.innerHTML = `<div class="chart-empty">Waiting for snapshots…</div>`;
+          return;
+        }
+
+        const W = 720;
+        const H = 210;
+        const padL = 44;
+        const padR = 16;
+        const padT = 16;
+        const padB = 28;
+        const plotW = W - padL - padR;
+        const plotH = H - padT - padB;
+        const yPos = (pct) => padT + plotH - (Math.max(0, Math.min(100, pct)) / 100) * plotH;
+
+        const bands = [
+          { color: "#d97706", get: (r) => r[5] }, // mine
+          { color: "#be123c", get: (r) => r[6] }, // walk
+          { color: "#0284c7", get: (r) => r[7] }, // work
+          { color: "#94a3b8", get: (r) => r[8] }, // idle
+        ];
+
+        let content = "";
+        if (rows.length === 1) {
+          const r = rows[0];
+          let cum = 0;
+          const barX = padL + plotW * 0.35;
+          const barW = plotW * 0.3;
+          for (const b of bands) {
+            const v = b.get(r);
+            const yTop = yPos(cum + v);
+            const yBot = yPos(cum);
+            content += `<rect x="${barX}" y="${yTop}" width="${barW}" height="${Math.max(0, yBot - yTop)}" fill="${b.color}" opacity="0.88" />`;
+            cum += v;
+          }
+        } else {
+          const prev = new Array(rows.length).fill(0);
+          for (const b of bands) {
+            const next = rows.map((r, i) => Math.min(100, prev[i] + b.get(r)));
+            const topPts = next.map((v, i) => `${xPos(i, rows.length, padL, plotW).toFixed(1)},${yPos(v).toFixed(1)}`);
+            const botPts = prev
+              .map((v, i) => `${xPos(i, rows.length, padL, plotW).toFixed(1)},${yPos(v).toFixed(1)}`)
+              .reverse();
+            content += `<polygon points="${topPts.concat(botPts).join(" ")}" fill="${b.color}" opacity="0.82" />`;
+            for (let i = 0; i < rows.length; i++) prev[i] = next[i];
+          }
+        }
+
+        const gridLines = [0, 25, 50, 75, 100]
+          .map((v) => {
+            const y = yPos(v);
+            return `
+              <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#e5e2da" stroke-width="1" />
+              <text x="${padL - 6}" y="${y + 4}" text-anchor="end" font-size="10" fill="#65605a" font-family="ui-monospace, monospace">${v}%</text>
+            `;
+          })
+          .join("");
+
+        const markers = deployMarkers(rows)
+          .map((m) => {
+            const x = xPos(m.idx, rows.length, padL, plotW);
+            return `<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + plotH}" stroke="#0f172a" stroke-dasharray="4 3" stroke-width="1.2" opacity="0.6" />`;
+          })
+          .join("");
+
+        const xLabels = `
+          <text x="${padL}" y="${H - 6}" text-anchor="start" font-size="10" fill="#65605a" font-family="ui-monospace, monospace">t=${rows[0][0]}</text>
+          <text x="${W - padR}" y="${H - 6}" text-anchor="end" font-size="10" fill="#65605a" font-family="ui-monospace, monospace">t=${rows[rows.length - 1][0]}</text>
+        `;
+
+        el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${content}${gridLines}${markers}${xLabels}</svg>`;
+      }
+
+      function renderAll(meta) {
+        const rows = filterRows(allRows, activeRange);
+        const latest = rows[rows.length - 1];
+
+        if (latest) {
+          document.getElementById("kpi-rcl").textContent = `${meta.room} · RCL ${latest[1]}`;
+          document.getElementById("kpi-harvest").textContent = `${latest[4].toFixed(1)} e/t`;
+          document.getElementById("kpi-walk").textContent = `${latest[6]}%`;
+          document.getElementById("kpi-workers").textContent = `${latest[3]} (${latest[9]}%)`;
+          document.getElementById("kpi-cpu").textContent = `${latest[10].toFixed(2)}`;
+          document.getElementById("kpi-sha").textContent = latest[11];
+        }
+
+        const spanHours =
+          rows.length > 1 ? (((rows[rows.length - 1][0] - rows[0][0]) / TICKS_PER_HOUR).toFixed(1) + "h") : "single point";
+        document.getElementById("span-badge").textContent = `${rows.length} snapshots · ${spanHours}`;
+
+        renderLineChart("chart-harvest", rows, [{ color: "#d97706", get: (r) => r[4] }], 20);
+        renderStackedTimeChart("chart-time", rows);
+        renderLineChart("chart-cpu", rows, [
+          { color: "#0284c7", get: (r) => r[10] },
+          // Scale spawn utilization (0..100%) to the chart's y-axis cleanly
+          { color: "#7c3aed", dash: "5 4", get: (r) => r[9], scale: (v, max) => (v / 100) * max },
+        ]);
+
+        const tbody = document.getElementById("recent-body");
+        if (rows.length === 0) {
+          tbody.innerHTML = `<tr><td colspan="8" style="color: var(--muted);">No snapshots yet.</td></tr>`;
+        } else {
+          tbody.innerHTML = rows
+            .slice(-10)
+            .reverse()
+            .map(
+              (r) => `
+                <tr>
+                  <td><code>${r[0]}</code></td>
+                  <td>RCL ${r[1]} (${r[2].toLocaleString()})</td>
+                  <td>${r[3]}</td>
+                  <td><strong>${r[4].toFixed(1)}</strong> e/t</td>
+                  <td>${r[5]}% / <strong style="color: var(--rose);">${r[6]}%</strong> / ${r[7]}% / ${r[8]}%</td>
+                  <td>${r[9]}%</td>
+                  <td>${r[10].toFixed(2)}</td>
+                  <td><code>${r[11]}</code></td>
+                </tr>
+              `,
+            )
+            .join("");
+        }
+      }
+
+      let lastMeta = { shard: "shard3", room: "E57S45" };
+
+      async function loadTelemetry() {
+        const statusNote = document.getElementById("status-note");
+        const warnBox = document.getElementById("warn-box");
+        statusNote.textContent = "fetching…";
+        try {
+          const res = await fetch("/api/telemetry");
+          const data = await res.json();
+          lastMeta = data;
+          allRows = data.rows ?? [];
+
+          document.getElementById("top-meta").textContent =
+            `${data.shard} / ${data.room} · Segment ${data.segment} (${data.liveCount} live, ${data.totalCount} archived)`;
+          statusNote.textContent = `updated ${new Date(data.fetchedAt).toLocaleTimeString()}`;
+
+          if (data.warning) {
+            warnBox.style.display = "block";
+            warnBox.textContent = data.warning;
+          } else {
+            warnBox.style.display = "none";
+          }
+
+          renderAll(data);
+        } catch (err) {
+          statusNote.textContent = "failed";
+          warnBox.style.display = "block";
+          warnBox.textContent = `Could not load /api/telemetry (make sure you started this via "mise run docs"): ${err.message}`;
+        }
+      }
+
+      document.querySelectorAll("button.tool[data-range]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("button.tool[data-range]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          activeRange = btn.dataset.range;
+          renderAll(lastMeta);
+        });
+      });
+
+      document.getElementById("btn-refresh").addEventListener("click", loadTelemetry);
+      loadTelemetry();
+    </script>
+  </body>
+</html>

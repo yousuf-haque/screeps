@@ -10,6 +10,7 @@
 .env
 .env.*
 !.env.example
+/.telemetry-history.json
 
 # OS / Editor
 .DS_Store
