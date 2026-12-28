@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[profile.release]
+# Optimize for small binary size + fast global-reset compilation without crippling hot loops.
+# Note: avoid `strip = true` so `wasm-bindgen` / `wasm-opt` can read the `target_features` section.
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,98 @@
+[tools]
+node = "24"
+pnpm = "10"
+rust = { version = "1.101.0", targets = ["wasm32-unknown-unknown"] }
+"cargo:wasm-pack" = "0.15.2"
+
+[env]
+_.file = ".env"
+
+[tasks."build:wasm"]
+description = "Compile the Rust kernel crate to WebAssembly + TS declarations"
+sources = ["crates/**/*.rs", "crates/**/Cargo.toml", "Cargo.toml", "Cargo.lock"]
+outputs = [
+  "src/wasm/screeps_kernel.js",
+  "src/wasm/screeps_kernel.d.ts",
+  "src/wasm/screeps_kernel_bg.wasm",
+]
+run = "wasm-pack build crates/kernel --target web --release --no-pack --out-dir ../../src/wasm"
+
+[tasks.typecheck]
+description = "Type-check Screeps source, tests, and tooling"
+depends = ["build:wasm"]
+run = [
+  "pnpm exec tsc --noEmit",
+  "pnpm exec tsc -p tsconfig.node.json --noEmit",
+]
+
+[tasks."build:ts"]
+description = "Bundle TypeScript + emit WASM binary into dist/"
+depends = ["build:wasm"]
+sources = [
+  "src/**/*.ts",
+  "src/wasm/**/*",
+  "rollup.config.ts",
+  "tsconfig.json",
+  "package.json",
+]
+outputs = [
+  "dist/main.js",
+  "dist/main.js.map",
+  "dist/screeps_kernel.wasm",
+]
+run = "pnpm exec rollup -c rollup.config.ts"
+
+[tasks.build]
+description = "Type-check and build the full Screeps bundle (JS + WASM)"
+depends = ["typecheck", "build:ts"]
+
+[tasks."test:rust"]
+description = "Run native Rust unit tests"
+run = "cargo test"
+
+[tasks."test:ts"]
+description = "Run TypeScript + WASM integration tests via Vitest"
+depends = ["build:wasm"]
+run = "pnpm exec vitest run"
+
+[tasks.test]
+description = "Run both Rust and TypeScript/WASM test suites"
+depends = ["test:rust", "test:ts"]
+
+[tasks.branch]
+description = "Print the current git branch and Screeps local sync destination"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+branch=$(git rev-parse --abbrev-ref HEAD)
+dest="$HOME/Library/Application Support/Screeps/scripts/screeps.com/$branch"
+echo "branch=$branch"
+echo "dest=$dest"
+"""
+
+[tasks.deploy]
+alias = "push"
+description = "Build and mirror dist/ to the local Screeps client folder for the current git branch"
+depends = ["build"]
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+branch="${1:-$(git rev-parse --abbrev-ref HEAD)}"
+dest="$HOME/Library/Application Support/Screeps/scripts/screeps.com/$branch"
+mkdir -p "$dest"
+rsync -ac --delete --exclude='*.map' dist/ "$dest/"
+echo "mirrored dist/ to $dest"
+"""
+
+[tasks."deploy:api"]
+description = "Build and atomically upload dist/ (JS, sourcemaps, WASM) via the Screeps HTTP API"
+depends = ["build"]
+run = "node scripts/upload.ts"
+
+[tasks.watch]
+description = "Rebuild and deploy on source changes"
+run = "mise watch deploy"
+
+[tasks.clean]
+description = "Remove build artifacts and generated WASM bindings"
+run = "rm -rf dist src/wasm target"
