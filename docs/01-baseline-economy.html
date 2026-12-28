@@ -74,22 +74,26 @@
 
       <div class="lab">
         <div class="lab-header">
-          <span class="lab-title">Interactive Lab 1 · Live Rust/WASM Room Ripple (BFS)</span>
+          <span class="lab-title">Interactive Lab 1 · Live Rust/WASM BFS on <code>shard3 / E57S45</code></span>
           <span id="wasm-status" class="badge">loading wasm…</span>
         </div>
 
         <div class="controls">
           <button class="tool active" data-tool="wall">Paint Wall</button>
           <button class="tool" data-tool="plain">Erase Plain</button>
-          <button class="tool" data-tool="spawn">Move Spawn (Seed)</button>
+          <button class="tool" data-tool="spawn">Move Spawn</button>
           <button class="tool" data-tool="source">Toggle Source</button>
-          <button class="tool" id="btn-reset">Reset Sample Room</button>
+          <button class="tool" id="btn-seed-toggle">Seed: Spawn</button>
+          <button class="tool" id="btn-reset-live">Reset E57S45</button>
+          <button class="tool" id="btn-reset-sample">Synthetic Cave</button>
         </div>
 
         <div class="grid-layout">
           <canvas id="bfs-canvas" width="500" height="500"></canvas>
           <div class="inspector">
             <strong>Live WASM Readout</strong>
+            <div class="row"><span class="label">Room</span><span id="stat-room">E57S45</span></div>
+            <div class="row"><span class="label">BFS seed</span><span id="stat-seed">Spawn (24,33)</span></div>
             <div class="row"><span class="label">BFS runtime</span><span id="stat-ms">—</span></div>
             <div class="row"><span class="label">Hover (x, y)</span><span id="stat-xy">—</span></div>
             <div class="row"><span class="label">Flat index</span><span id="stat-idx">—</span></div>
@@ -99,8 +103,8 @@
             <strong>Sources Survey</strong>
             <div id="stat-sources"></div>
             <p style="margin: 0.3rem 0 0; color: var(--muted); font-size: 0.74rem; font-family: var(--sans);">
-              White square = Spawn (pebble drop, d=0). Yellow diamonds = Energy Sources. Try drawing a wall between
-              Spawn and S1 to see S1's true walking distance jump.
+              White square = Spawn. Violet circle = Controller. Yellow diamonds = Sources. Dark-green dots = Swamps.
+              Toggle <strong>Seed: Spawn / Controller</strong> to see the +6 tile rock detour from S1 (22,19) to Controller (41,41).
             </p>
           </div>
         </div>
@@ -177,14 +181,19 @@
           <span class="badge">Matches src/economy/spawner.ts</span>
         </div>
 
+        <div class="controls">
+          <button class="tool" id="btn-preset-s1">E57S45 · S1 (22,19): 21t avg, 5 slots</button>
+          <button class="tool" id="btn-preset-s2">E57S45 · S2 (3,30): 29t avg, 3 slots</button>
+        </div>
+
         <div class="slider-grid">
           <div class="slider-field">
-            <label><span>One-way walking distance</span><span id="lbl-dist">15 tiles</span></label>
-            <input id="in-dist" type="range" min="3" max="45" value="15" />
+            <label><span>One-way walking distance</span><span id="lbl-dist">21 tiles</span></label>
+            <input id="in-dist" type="range" min="3" max="45" value="21" />
           </div>
           <div class="slider-field">
-            <label><span>Open harvest slots at source</span><span id="lbl-slots">2 slots</span></label>
-            <input id="in-slots" type="range" min="1" max="5" value="2" />
+            <label><span>Open harvest slots at source</span><span id="lbl-slots">5 slots</span></label>
+            <input id="in-slots" type="range" min="1" max="5" value="5" />
           </div>
           <div class="slider-field">
             <label><span>Worker body preset</span></label>
@@ -393,17 +402,34 @@
       const statusEl = document.getElementById("wasm-status");
 
       let terrain = new Uint8Array(SIZE * SIZE);
-      let spawn = { x: 25, y: 24 };
+      let spawn = { x: 24, y: 33 };
+      let controller = { x: 41, y: 41 };
       let sources = [
-        { x: 11, y: 14 },
-        { x: 38, y: 35 },
+        { x: 22, y: 19 },
+        { x: 3, y: 30 },
       ];
+      let liveRoomData = null;
+      let roomLabel = "E57S45";
+      let seedTarget = "spawn"; // "spawn" | "controller"
       let distGrid = new Uint8Array(SIZE * SIZE).fill(UNREACHABLE);
+      let spawnDistGrid = new Uint8Array(SIZE * SIZE).fill(UNREACHABLE);
+      let ctrlDistGrid = new Uint8Array(SIZE * SIZE).fill(UNREACHABLE);
       let activeTool = "wall";
       let painting = false;
       let wasmReady = false;
 
+      function loadLiveRoom(data) {
+        roomLabel = `${data.shard}/${data.room}`;
+        for (let i = 0; i < SIZE * SIZE; i++) {
+          terrain[i] = Number(data.terrain[i]);
+        }
+        spawn = { ...data.spawn };
+        controller = { ...data.controller };
+        sources = data.sources.map((s) => ({ ...s }));
+      }
+
       function seedSampleRoom() {
+        roomLabel = "Synthetic Cave";
         terrain.fill(0);
         for (let i = 0; i < SIZE; i++) {
           if (i < 20 || i > 29) {
@@ -444,6 +470,7 @@
         terrain[24 * SIZE + 25] = 0;
         terrain[35 * SIZE + 38] = 0;
         spawn = { x: 25, y: 24 };
+        controller = { x: 40, y: 8 };
         sources = [
           { x: 11, y: 14 },
           { x: 38, y: 35 },
@@ -468,18 +495,26 @@
       function recomputeBfs() {
         if (!wasmReady) return;
         const t0 = performance.now();
-        distGrid = bfs_distances(terrain, new Uint8Array([spawn.x, spawn.y]));
+        spawnDistGrid = bfs_distances(terrain, new Uint8Array([spawn.x, spawn.y]));
         const elapsed = performance.now() - t0;
+        ctrlDistGrid = bfs_distances(terrain, new Uint8Array([controller.x, controller.y]));
+        distGrid = seedTarget === "spawn" ? spawnDistGrid : ctrlDistGrid;
+
+        document.getElementById("stat-room").textContent = roomLabel;
+        const activeSeed = seedTarget === "spawn" ? spawn : controller;
+        document.getElementById("stat-seed").textContent =
+          `${seedTarget === "spawn" ? "Spawn" : "Ctrl"} (${activeSeed.x},${activeSeed.y})`;
         document.getElementById("stat-ms").textContent = `${(elapsed * 1000).toFixed(0)} µs`;
 
         const srcContainer = document.getElementById("stat-sources");
         srcContainer.innerHTML = "";
         sources.forEach((s, idx) => {
           const slots = count_open_neighbors(terrain, s.x, s.y);
-          const dist = minNeighborDist(distGrid, s.x, s.y);
+          const dSp = minNeighborDist(spawnDistGrid, s.x, s.y);
+          const dCt = minNeighborDist(ctrlDistGrid, s.x, s.y);
           const row = document.createElement("div");
           row.className = "row";
-          row.innerHTML = `<span class="label">S${idx + 1} (${s.x},${s.y})</span><span>slots:${slots} d:${dist === UNREACHABLE ? "∞" : dist}</span>`;
+          row.innerHTML = `<span class="label">S${idx + 1} (${s.x},${s.y})</span><span>sl:${slots} sp:${dSp === UNREACHABLE ? "∞" : dSp} ct:${dCt === UNREACHABLE ? "∞" : dCt}</span>`;
           srcContainer.appendChild(row);
         });
 
@@ -496,7 +531,8 @@
         for (let y = 0; y < SIZE; y++) {
           for (let x = 0; x < SIZE; x++) {
             const idx = y * SIZE + x;
-            if ((terrain[idx] & 1) !== 0) {
+            const tVal = terrain[idx];
+            if ((tVal & 1) !== 0) {
               ctx.fillStyle = "#1e293b";
             } else if (distGrid[idx] === UNREACHABLE) {
               ctx.fillStyle = "#475569";
@@ -507,15 +543,32 @@
               ctx.fillStyle = `hsl(${hue}, 72%, ${light}%)`;
             }
             ctx.fillRect(x * cell, y * cell, cell, cell);
+
+            // Subtle swamp dot overlay so real swamp patches stay visible over the heatmap
+            if ((tVal & 1) === 0 && (tVal & 2) !== 0) {
+              ctx.fillStyle = "rgba(22, 101, 52, 0.55)";
+              ctx.fillRect(x * cell + 2, y * cell + 2, cell - 4, cell - 4);
+            }
           }
         }
 
+        // Draw Controller (violet circle)
+        ctx.fillStyle = "#7c3aed";
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc((controller.x + 0.5) * cell, (controller.y + 0.5) * cell, cell * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // Draw Spawn (white square)
         ctx.fillStyle = "#ffffff";
         ctx.strokeStyle = "#0f172a";
         ctx.lineWidth = 2;
         ctx.fillRect(spawn.x * cell + 1, spawn.y * cell + 1, cell - 2, cell - 2);
         ctx.strokeRect(spawn.x * cell + 1, spawn.y * cell + 1, cell - 2, cell - 2);
 
+        // Draw Sources (yellow diamonds)
         for (const s of sources) {
           const cx = (s.x + 0.5) * cell;
           const cy = (s.y + 0.5) * cell;
@@ -570,7 +623,10 @@
         document.getElementById("stat-xy").textContent = `(${x}, ${y})`;
         document.getElementById("stat-idx").textContent = String(idx);
         const d = distGrid[idx];
-        document.getElementById("stat-dist").textContent = d === UNREACHABLE ? "∞ (wall)" : `${d} steps`;
+        const tVal = terrain[idx];
+        const kind = (tVal & 1) !== 0 ? "wall" : (tVal & 2) !== 0 ? "swamp" : "plain";
+        document.getElementById("stat-dist").textContent =
+          d === UNREACHABLE ? `∞ (${kind})` : `${d} steps (${kind})`;
         if (wasmReady) {
           document.getElementById("stat-slots").textContent = `${count_open_neighbors(terrain, x, y)} / 8`;
         }
@@ -600,18 +656,36 @@
         });
       });
 
-      document.getElementById("btn-reset").addEventListener("click", () => {
+      const seedToggleBtn = document.getElementById("btn-seed-toggle");
+      seedToggleBtn.addEventListener("click", () => {
+        seedTarget = seedTarget === "spawn" ? "controller" : "spawn";
+        seedToggleBtn.textContent = seedTarget === "spawn" ? "Seed: Spawn" : "Seed: Controller";
+        recomputeBfs();
+      });
+
+      document.getElementById("btn-reset-live").addEventListener("click", () => {
+        if (liveRoomData) loadLiveRoom(liveRoomData);
+        recomputeBfs();
+      });
+
+      document.getElementById("btn-reset-sample").addEventListener("click", () => {
         seedSampleRoom();
         recomputeBfs();
       });
 
-      seedSampleRoom();
       try {
-        await initWasm();
+        const [res] = await Promise.all([fetch("./data/e57s45.json"), initWasm()]);
+        if (res.ok) {
+          liveRoomData = await res.json();
+          loadLiveRoom(liveRoomData);
+        } else {
+          seedSampleRoom();
+        }
         wasmReady = true;
         statusEl.textContent = "screeps_kernel.wasm live";
         recomputeBfs();
       } catch (err) {
+        seedSampleRoom();
         statusEl.className = "status-err";
         statusEl.textContent = `WASM failed (serve via "mise run docs"): ${err.message}`;
       }
@@ -672,6 +746,16 @@
       inDist.addEventListener("input", updateEconomyLab);
       inSlots.addEventListener("input", updateEconomyLab);
       inBody.addEventListener("change", updateEconomyLab);
+      document.getElementById("btn-preset-s1").addEventListener("click", () => {
+        inDist.value = "21";
+        inSlots.value = "5";
+        updateEconomyLab();
+      });
+      document.getElementById("btn-preset-s2").addEventListener("click", () => {
+        inDist.value = "29";
+        inSlots.value = "3";
+        updateEconomyLab();
+      });
       updateEconomyLab();
     </script>
   </body>
