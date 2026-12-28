@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { selectDemand } from "../src/economy/demands";
-import { computeTargetWorkers, designGeneralistBody, estimateCycleTicks } from "../src/economy/spawner";
+import {
+  computeNeededHaulerCarry,
+  computeTargetWorkers,
+  designGeneralistBody,
+  designHaulerBody,
+  designMinerBody,
+  designSpecialistWorkerBody,
+  estimateCycleTicks,
+  minerReplacementLeadTime,
+} from "../src/economy/spawner";
 
 describe("Demand ledger priority ordering", () => {
   it("prioritizes refill > controller_guard > build > upgrade", () => {
@@ -57,5 +66,49 @@ describe("Generalist capital allocation & Little's Law sizing", () => {
     );
     expect(wide).toBeGreaterThan(narrow);
     expect(wide).toBeLessThanOrEqual(10);
+  });
+});
+
+describe("Milestone 2 specialized roles & transport economics", () => {
+  it("prioritizes container repair above building/upgrading and below refill/guard", () => {
+    const picked = selectDemand([
+      { kind: "upgrade", distance: 1, target: "ctrl" },
+      { kind: "build", distance: 2, target: "site" },
+      { kind: "repair", distance: 12, target: "container" },
+    ]);
+    expect(picked?.target).toBe("container");
+  });
+
+  it("designs 5-WORK 550e static miners, full-speed haulers, and WORK-heavy specialist workers", () => {
+    const miner550 = designMinerBody(550)!;
+    expect(miner550.workParts).toBe(5);
+    expect(miner550.carryParts).toBe(0);
+    expect(miner550.moveParts).toBe(1);
+    expect(miner550.cost).toBe(550);
+
+    const hauler550 = designHaulerBody(550)!;
+    expect(hauler550.workParts).toBe(0);
+    expect(hauler550.carryParts).toBe(5);
+    expect(hauler550.moveParts).toBe(5);
+    expect(hauler550.cost).toBe(500);
+
+    const worker550 = designSpecialistWorkerBody(550)!;
+    expect(worker550.workParts).toBe(3);
+    expect(worker550.carryParts).toBe(2);
+    expect(worker550.cost).toBe(550);
+  });
+
+  it("sizes hauler carry parts from round-trip distance and computes miner replacement lead time", () => {
+    // E57S45 sources: S1 (13 sp / 28 ct -> 21 avg), S2 (20 sp / 37 ct -> 29 avg)
+    const carry = computeNeededHaulerCarry([
+      { distToSpawn: 13, distToController: 28 },
+      { distToSpawn: 20, distToController: 37 },
+    ]);
+    expect(carry).toBeGreaterThanOrEqual(20);
+    expect(carry).toBeLessThanOrEqual(24);
+
+    const miner550 = designMinerBody(550)!;
+    // 6 parts * 3 = 18 spawn ticks + 20 tiles * 5 ticks/tile + 5 safety = 123 ticks
+    expect(minerReplacementLeadTime(miner550, 20)).toBe(123);
   });
 });

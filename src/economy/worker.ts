@@ -1,12 +1,7 @@
 import type { RoomSurvey, SourceSurvey } from "../room/survey";
+import type { CreepActivityReport } from "../types";
+import type { RoomBuffers } from "./buffers";
 import { findBestDemand } from "./demands";
-
-export type WorkerActivity = "harvest" | "travel" | "work" | "idle";
-
-export interface WorkerTickReport {
-  activity: WorkerActivity;
-  energyHarvested: number;
-}
 
 /**
  * Picks the least-congested source relative to its physical `openSlots` capacity.
@@ -28,11 +23,18 @@ function pickSource(survey: RoomSurvey, assignments: Map<Id<Source>, number>): S
 }
 
 /**
- * Runs all generalist workers in `room` using a clean 2-state FSM (`harvest` <-> `work`).
- * Returns per-creep activity reports so telemetry can measure exact time splits.
+ * Runs all workers in `room` using a clean 2-state FSM (`harvest` <-> `work`).
+ * - Once buffers exist, workers withdraw directly from the Controller Container (or nearest
+ *   stocked Source Container), eliminating long mining commutes.
+ * - Before containers exist (RCL 1 / cold-start), workers harvest directly from Sources.
  */
-export function runWorkers(room: Room, survey: RoomSurvey, workers: Creep[]): WorkerTickReport[] {
-  // Count current source assignments for load-balancing across open harvest slots.
+export function runWorkers(
+  room: Room,
+  survey: RoomSurvey,
+  buffers: RoomBuffers,
+  workers: Creep[],
+  haulerCount: number,
+): CreepActivityReport[] {
   const assignments = new Map<Id<Source>, number>();
   for (const creep of workers) {
     if (creep.memory.sourceId) {
@@ -40,12 +42,11 @@ export function runWorkers(room: Room, survey: RoomSurvey, workers: Creep[]): Wo
     }
   }
 
-  const reports: WorkerTickReport[] = [];
+  const reports: CreepActivityReport[] = [];
 
   for (const creep of workers) {
     if (creep.spawning) continue;
 
-    // Assign a source once on first active tick.
     if (!creep.memory.sourceId) {
       const chosen = pickSource(survey, assignments);
       if (chosen) {
@@ -54,8 +55,7 @@ export function runWorkers(room: Room, survey: RoomSurvey, workers: Creep[]): Wo
       }
     }
 
-    // State transitions: flip when store hits empty or full.
-    const state = creep.memory.state ?? "harvest";
+    const state = creep.memory.state === "work" ? "work" : "harvest";
     if (state === "work" && creep.store.getUsedCapacity(RESOURCE_ENERGY) === 0) {
       creep.memory.state = "harvest";
     } else if (state === "harvest" && creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) {
@@ -63,16 +63,48 @@ export function runWorkers(room: Room, survey: RoomSurvey, workers: Creep[]): Wo
     }
 
     if (creep.memory.state === "harvest") {
-      reports.push(runHarvestState(creep));
+      reports.push(runAcquireEnergy(room, buffers, creep));
     } else {
-      reports.push(runWorkState(room, creep));
+      reports.push(runWorkState(room, buffers, creep, haulerCount));
     }
   }
 
   return reports;
 }
 
-function runHarvestState(creep: Creep): WorkerTickReport {
+function runAcquireEnergy(room: Room, buffers: RoomBuffers, creep: Creep): CreepActivityReport {
+  // 1. Prefer the Controller Container buffer (zero commute for upgraders!).
+  const cc = buffers.controllerContainer;
+  if (cc && cc.store.getUsedCapacity(RESOURCE_ENERGY) >= 50) {
+    return withdrawOrMove(creep, cc);
+  }
+
+  // 2. Otherwise withdraw from the nearest stocked Source Container.
+  const stockedSources = [...buffers.sourceContainers.values()].filter(
+    (c) => c.store.getUsedCapacity(RESOURCE_ENERGY) >= 50,
+  );
+  if (stockedSources.length > 0) {
+    const nearest = creep.pos.findClosestByRange(stockedSources);
+    if (nearest) return withdrawOrMove(creep, nearest);
+  }
+
+  // 3. Pick up nearby dropped energy piles if any.
+  const drops = room.find(FIND_DROPPED_RESOURCES, {
+    filter: (r) => r.resourceType === RESOURCE_ENERGY && r.amount >= 50,
+  });
+  if (drops.length > 0) {
+    const nearest = creep.pos.findClosestByRange(drops);
+    if (nearest) {
+      const res = creep.pickup(nearest);
+      if (res === OK) return { activity: "work", energyHarvested: 0 };
+      if (res === ERR_NOT_IN_RANGE) {
+        creep.moveTo(nearest, { reusePath: 5, visualizePathStyle: { stroke: "#f59e0b", opacity: 0.25 } });
+        return { activity: "travel", energyHarvested: 0 };
+      }
+    }
+  }
+
+  // 4. Fallback: harvest directly from assigned Source (RCL 1 / pre-container operation).
   const source = creep.memory.sourceId ? Game.getObjectById(creep.memory.sourceId) : null;
   if (!source) {
     return { activity: "idle", energyHarvested: 0 };
@@ -90,8 +122,25 @@ function runHarvestState(creep: Creep): WorkerTickReport {
   return { activity: "idle", energyHarvested: 0 };
 }
 
-function runWorkState(room: Room, creep: Creep): WorkerTickReport {
-  const demand = findBestDemand(room, creep);
+function withdrawOrMove(creep: Creep, container: StructureContainer): CreepActivityReport {
+  const res = creep.withdraw(container, RESOURCE_ENERGY);
+  if (res === OK) return { activity: "work", energyHarvested: 0 };
+  if (res === ERR_NOT_IN_RANGE) {
+    creep.moveTo(container, { reusePath: 5, visualizePathStyle: { stroke: "#f59e0b", opacity: 0.25 } });
+    return { activity: "travel", energyHarvested: 0 };
+  }
+  return { activity: "idle", energyHarvested: 0 };
+}
+
+function runWorkState(
+  room: Room,
+  buffers: RoomBuffers,
+  creep: Creep,
+  haulerCount: number,
+): CreepActivityReport {
+  const demand = findBestDemand(room, creep, buffers.allContainers, {
+    includeRefill: haulerCount === 0,
+  });
   if (!demand) {
     return { activity: "idle", energyHarvested: 0 };
   }
@@ -99,6 +148,8 @@ function runWorkState(room: Room, creep: Creep): WorkerTickReport {
   let res: number;
   if (demand.kind === "refill") {
     res = creep.transfer(demand.target, RESOURCE_ENERGY);
+  } else if (demand.kind === "repair") {
+    res = creep.repair(demand.target);
   } else if (demand.kind === "build") {
     res = creep.build(demand.target);
   } else {

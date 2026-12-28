@@ -1,15 +1,17 @@
+export type CreepRole = "miner" | "hauler" | "worker";
 export type WorkerState = "harvest" | "work";
+export type HaulerState = "pickup" | "deliver";
 
-export interface WorkerCreepMemory {
-  role: "worker";
-  state: WorkerState;
-  sourceId?: Id<Source>;
+export interface CreepActivityReport {
+  activity: "harvest" | "travel" | "work" | "idle";
+  energyHarvested: number;
 }
 
 declare global {
   interface CreepMemory {
-    role?: "worker";
-    state?: WorkerState;
+    role?: CreepRole;
+    state?: WorkerState | HaulerState;
     sourceId?: Id<Source>;
+    containerPos?: { x: number; y: number };
   }
 }

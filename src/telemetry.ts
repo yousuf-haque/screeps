@@ -1,6 +1,6 @@
 import { getBuildInfo } from "./buildInfo";
-import type { WorkerTickReport } from "./economy/worker";
 import type { RoomSurvey } from "./room/survey";
+import type { CreepActivityReport } from "./types";
 
 const WINDOW_TICKS = 100;
 export const TELEMETRY_SEGMENT = 90;
@@ -154,6 +154,12 @@ export function flushTelemetrySegment(): void {
   hasFlushedOnce = true;
 }
 
+export interface RoleCounts {
+  miners: number;
+  haulers: number;
+  workers: number;
+}
+
 /**
  * Records a tick's supply-chain telemetry in a rolling 100-tick heap window, schedules periodic
  * Segment 90 snapshots, and renders a compact HUD + source annotations onto the room.
@@ -161,7 +167,8 @@ export function flushTelemetrySegment(): void {
 export function recordAndDrawTelemetry(
   room: Room,
   survey: RoomSurvey,
-  reports: readonly WorkerTickReport[],
+  reports: readonly CreepActivityReport[],
+  roles: RoleCounts,
   isSpawning: boolean,
   cpuUsed: number,
 ): void {
@@ -219,7 +226,7 @@ export function recordAndDrawTelemetry(
     RawMemory.setActiveSegments([TELEMETRY_SEGMENT]);
   }
 
-  drawHud(room, survey, summary, history.length, reports.length, build.sha, build.builtAt);
+  drawHud(room, survey, summary, history.length, roles, build.sha, build.builtAt);
 }
 
 function drawHud(
@@ -227,14 +234,14 @@ function drawHud(
   survey: RoomSurvey,
   s: RollingSummary,
   windowLen: number,
-  workerCount: number,
+  roles: RoleCounts,
   sha: string,
   builtAt: string,
 ): void {
   const v = room.visual;
 
   const lines = [
-    `RCL ${room.controller?.level ?? 0} | ${sha} | Workers: ${workerCount} | E: ${room.energyAvailable}/${room.energyCapacityAvailable}`,
+    `RCL ${room.controller?.level ?? 0} | ${sha} | M:${roles.miners} H:${roles.haulers} W:${roles.workers} | E: ${room.energyAvailable}/${room.energyCapacityAvailable}`,
     `Harvest: ${s.harvestRate.toFixed(1)} e/t | Spawn util: ${s.spawnUtil}%`,
     `Time: mine ${s.minePct}% · walk ${s.walkPct}% · work ${s.workPct}% · idle ${s.idlePct}%`,
     `CPU avg: ${s.cpuAvg.toFixed(2)} (${windowLen}t) · built ${builtAt}`,

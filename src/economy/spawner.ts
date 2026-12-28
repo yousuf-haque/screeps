@@ -1,5 +1,7 @@
+import type { RoomPlan } from "../room/planner";
 import type { RoomSurvey, SourceSurvey } from "../room/survey";
 import { UNREACHABLE } from "../wasm";
+import type { RoomBuffers } from "./buffers";
 
 const PART_COST = {
   work: 100,
@@ -9,6 +11,8 @@ const PART_COST = {
 
 export const SOURCE_ENERGY_PER_TICK = 10; // 3,000 energy regenerated every 300 ticks
 const MAX_GENERALIST_WORKERS = 10;
+const MAX_HAULERS = 6;
+const MAX_HAULER_CARRY_PARTS = 24;
 
 export interface BodySpec {
   parts: BodyPartConstant[];
@@ -19,44 +23,110 @@ export interface BodySpec {
 }
 
 /**
- * Designs a generalist worker body for a given energy budget.
- *
- * Fatigue economics on plains:
- * - Each non-MOVE part adds 2 fatigue/tile on plains; each MOVE removes 2 fatigue/tick.
- * - `[WORK, CARRY, MOVE]` (200e): 1:2 move ratio -> moves every 2 ticks when loaded (cold-start floor).
- * - `[WORK, CARRY, MOVE, MOVE]` (250e): 1:1 move ratio -> moves 1 tile/tick even when loaded!
- * - Larger RCL 2+ budgets scale balanced `[WORK, CARRY, MOVE, MOVE]` units up to 50 parts.
+ * Designs a generalist worker body (used at RCL 1 and before containers come online).
+ * - Cold-start floor (200-249e): `[WORK, CARRY, MOVE]` (200e)
+ * - Normal (250e+): scales full-speed `[WORK, CARRY, MOVE, MOVE]` units (250e each)
  */
 export function designGeneralistBody(energyBudget: number): BodySpec | undefined {
-  if (energyBudget < 200) {
-    return undefined;
-  }
-
-  // Emergency cold-start floor when only 200-249 energy is available.
+  if (energyBudget < 200) return undefined;
   if (energyBudget < 250) {
-    return {
-      parts: ["work", "carry", "move"],
-      cost: 200,
-      workParts: 1,
-      carryParts: 1,
-      moveParts: 1,
-    };
+    return { parts: ["work", "carry", "move"], cost: 200, workParts: 1, carryParts: 1, moveParts: 1 };
   }
 
-  // Scale full-speed `[work, carry, move, move]` units (250 energy each), capped at 4 units (1,000e)
-  // so workers stay agile and finish spawning quickly during early RCLs.
   const units = Math.min(Math.floor(energyBudget / 250), 4);
   const parts: BodyPartConstant[] = [];
   for (let i = 0; i < units; i++) {
     parts.push("work", "carry", "move", "move");
   }
-
   return {
     parts,
     cost: units * (PART_COST.work + PART_COST.carry + 2 * PART_COST.move),
     workParts: units,
     carryParts: units,
     moveParts: units * 2,
+  };
+}
+
+/**
+ * Designs a stationary extractor (`miner`) body: pure `WORK` + minimal `MOVE`, 0 `CARRY`.
+ * At 550e (RCL 2 with 5 Extensions): `[5xWORK, 1xMOVE]` mines 10 e/t, saturating a Source 100%!
+ */
+export function designMinerBody(energyBudget: number): BodySpec | undefined {
+  if (energyBudget < 250) return undefined;
+  // Reserve 1 MOVE (50e) and spend the rest on up to 5 WORK parts (100e each).
+  // At 600e+ (RCL 3), add a second MOVE to halve initial walk-in time.
+  const moveParts = energyBudget >= 600 ? 2 : 1;
+  const workParts = Math.min(5, Math.floor((energyBudget - moveParts * PART_COST.move) / PART_COST.work));
+  if (workParts < 2) return undefined;
+
+  const parts: BodyPartConstant[] = [];
+  for (let i = 0; i < workParts; i++) parts.push("work");
+  for (let i = 0; i < moveParts; i++) parts.push("move");
+
+  return {
+    parts,
+    cost: workParts * PART_COST.work + moveParts * PART_COST.move,
+    workParts,
+    carryParts: 0,
+    moveParts,
+  };
+}
+
+/**
+ * Designs a dedicated `hauler` body: pure `[CARRY, MOVE]` units (100e each = 50 carry at full speed
+ * on plains even when loaded, zero expensive `WORK` parts).
+ */
+export function designHaulerBody(energyBudget: number): BodySpec | undefined {
+  const units = Math.min(Math.floor(energyBudget / 100), 8);
+  if (units < 1) return undefined;
+
+  const parts: BodyPartConstant[] = [];
+  for (let i = 0; i < units; i++) {
+    parts.push("carry", "move");
+  }
+  return {
+    parts,
+    cost: units * (PART_COST.carry + PART_COST.move),
+    workParts: 0,
+    carryParts: units,
+    moveParts: units,
+  };
+}
+
+/**
+ * Designs a specialized consumer (`worker` = upgrader/builder) fed by containers & haulers.
+ * Because workers barely walk once containers exist, we bias budget toward `WORK` parts:
+ * at 550e -> `[3xWORK, 2xCARRY, 3xMOVE]` (3 e/t upgrading, 15/t building, 100 carry).
+ */
+export function designSpecialistWorkerBody(energyBudget: number): BodySpec | undefined {
+  if (energyBudget < 350) return designGeneralistBody(energyBudget);
+
+  // Build `[WORK, WORK, CARRY, MOVE, MOVE]` (350e) + extra `[WORK, CARRY, MOVE]` (200e) segments
+  // up to 800e (RCL 3).
+  if (energyBudget >= 750) {
+    return {
+      parts: ["work", "work", "work", "work", "carry", "carry", "carry", "move", "move", "move", "move"],
+      cost: 750,
+      workParts: 4,
+      carryParts: 3,
+      moveParts: 4,
+    };
+  }
+  if (energyBudget >= 550) {
+    return {
+      parts: ["work", "work", "work", "carry", "carry", "move", "move", "move"],
+      cost: 550,
+      workParts: 3,
+      carryParts: 2,
+      moveParts: 3,
+    };
+  }
+  return {
+    parts: ["work", "work", "carry", "move", "move"],
+    cost: 350,
+    workParts: 2,
+    carryParts: 1,
+    moveParts: 2,
   };
 }
 
@@ -68,10 +138,9 @@ export function estimateCycleTicks(
   oneWayDist: number,
 ): { harvestTicks: number; travelTicks: number; spendTicks: number; totalTicks: number } {
   const carryCapacity = body.carryParts * 50;
-  const harvestRate = body.workParts * 2; // 2 energy/tick per WORK part
-  const spendRate = body.workParts; // 1 energy/tick per WORK part when upgrading
+  const harvestRate = body.workParts * 2;
+  const spendRate = body.workParts;
 
-  // Plains ticks per tile: loaded = ceil((work + carry) / move), empty = ceil(work / move).
   const loadedTicksPerTile = Math.ceil((body.workParts + body.carryParts) / body.moveParts);
   const emptyTicksPerTile = Math.ceil(body.workParts / body.moveParts);
 
@@ -84,11 +153,7 @@ export function estimateCycleTicks(
 }
 
 /**
- * Uses Little's Law (`L = lambda * W`) + physical harvest-slot limits to derive target workers.
- *
- * Each worker only occupies a harvest slot for `harvestTicks / totalTicks` of its cycle.
- * Knowing the real BFS distance to each source lets us size concurrency to match the source's
- * 10 energy/tick regeneration rate without creating deadlocked queues at narrow 1-slot sources.
+ * Little's Law (`L = lambda * W`) generalist sizing (used at RCL 1 before containers are built).
  */
 export function computeTargetWorkers(
   sources: readonly Pick<SourceSurvey, "openSlots" | "distToSpawn" | "distToController">[],
@@ -98,19 +163,13 @@ export function computeTargetWorkers(
 
   for (const source of sources) {
     if (source.openSlots === 0) continue;
-
-    // Average sink distance between spawn and controller (fallback to 15 if unreachable).
     const dSpawn = source.distToSpawn < UNREACHABLE ? source.distToSpawn : 15;
     const dCtrl = source.distToController < UNREACHABLE ? source.distToController : dSpawn;
     const avgDist = Math.max(1, Math.round((dSpawn + dCtrl) / 2));
 
     const cycle = estimateCycleTicks(body, avgDist);
     const energyPerWorkerTick = (body.carryParts * 50) / cycle.totalTicks;
-
-    // Workers needed to absorb the source's 10 energy/tick supply rate.
     const supplyDemand = Math.ceil(SOURCE_ENERGY_PER_TICK / energyPerWorkerTick);
-
-    // Concurrency cap from Little's Law: keep average slot occupancy <= openSlots.
     const slotFraction = cycle.harvestTicks / cycle.totalTicks;
     const slotCap = Math.max(source.openSlots, Math.floor(source.openSlots / slotFraction));
 
@@ -120,31 +179,150 @@ export function computeTargetWorkers(
   return Math.max(2, Math.min(totalTarget, MAX_GENERALIST_WORKERS));
 }
 
-/** Runs capital allocation (spawning) for a room, including cold-start recovery if workers = 0. */
-export function runSpawner(room: Room, survey: RoomSurvey, activeWorkers: number): boolean {
+/**
+ * Transport capacity physics for dedicated haulers:
+ * To move `10 e/t` across round-trip distance `2 * d` (at 1 tile/tick), we need `20 * d` energy
+ * in transit = `ceil(20 * d / 50)` CARRY parts (with a 15% buffer for pickup/dropoff ticks).
+ */
+export function computeNeededHaulerCarry(
+  sources: readonly Pick<SourceSurvey, "distToSpawn" | "distToController">[],
+): number {
+  let totalCarry = 0;
+  for (const s of sources) {
+    const dSpawn = s.distToSpawn < UNREACHABLE ? s.distToSpawn : 15;
+    const dCtrl = s.distToController < UNREACHABLE ? s.distToController : dSpawn;
+    const avgDist = Math.max(5, Math.round((dSpawn + dCtrl) / 2));
+    const rawCarry = Math.ceil((SOURCE_ENERGY_PER_TICK * 2 * avgDist * 1.15) / 50);
+    totalCarry += rawCarry;
+  }
+  return Math.min(MAX_HAULER_CARRY_PARTS, totalCarry);
+}
+
+/**
+ * Supply-chain lead time for replacing a static miner before it expires so source uptime stays 100%:
+ * `leadTime = spawnTicks + walkInTicks + safetyMargin`.
+ */
+export function minerReplacementLeadTime(body: BodySpec, distToSpawn: number): number {
+  const spawnTicks = body.parts.length * 3;
+  const ticksPerTile = Math.ceil(body.workParts / body.moveParts);
+  return spawnTicks + distToSpawn * ticksPerTile + 5;
+}
+
+export interface FleetSnapshot {
+  miners: Creep[];
+  haulers: Creep[];
+  workers: Creep[];
+}
+
+/**
+ * Capital allocation (spawning) supporting seamless RCL 1 generalist -> RCL 2+ specialized
+ * transition and deadlock-proof cold-start recovery.
+ */
+export function runSpawner(
+  room: Room,
+  survey: RoomSurvey,
+  plan: RoomPlan,
+  buffers: RoomBuffers,
+  fleet: FleetSnapshot,
+): boolean {
   const spawn = room.find(FIND_MY_SPAWNS)[0];
   if (!spawn) return false;
   if (spawn.spawning) return true;
 
-  // Cold-start recovery: if the economy crashed to 0 creeps, spawn with whatever energy we have now
-  // instead of waiting forever for `energyCapacityAvailable` to fill.
-  const budget = activeWorkers === 0 ? room.energyAvailable : room.energyCapacityAvailable;
-  const body = designGeneralistBody(budget);
-  if (!body) return false;
+  const totalCreeps = fleet.miners.length + fleet.haulers.length + fleet.workers.length;
+  const specializedSources = survey.sources.filter((s) => buffers.sourceContainers.has(s.id));
 
-  const targetWorkers = computeTargetWorkers(survey.sources, body);
-  if (activeWorkers >= targetWorkers) {
+  // 1. Total crash recovery: if 0 creeps exist, spawn an affordable generalist immediately.
+  if (totalCreeps === 0) {
+    const body = designGeneralistBody(room.energyAvailable);
+    if (!body) return false;
+    return spawn.spawnCreep(body.parts, `w-${Game.time}`, {
+      memory: { role: "worker", state: "harvest" },
+    }) === OK;
+  }
+
+  // 2. Logistics deadlock guard: if specialized miners/containers exist but 0 haulers are alive,
+  // immediately spawn an affordable hauler with whatever energy is available right now.
+  if (specializedSources.length > 0 && fleet.haulers.length === 0) {
+    const body = designHaulerBody(room.energyAvailable);
+    if (body && room.energyAvailable >= body.cost) {
+      return spawn.spawnCreep(body.parts, `h-${Game.time}`, {
+        memory: { role: "hauler", state: "pickup" },
+      }) === OK;
+    }
     return false;
   }
 
-  if (room.energyAvailable < body.cost) {
+  const capBudget = room.energyCapacityAvailable;
+
+  // 3. Static Miners (with lead-time pre-spawning for zero source downtime)
+  const minerBody = designMinerBody(capBudget);
+  if (minerBody && specializedSources.length > 0) {
+    for (const src of specializedSources) {
+      const container = buffers.sourceContainers.get(src.id)!;
+      const dSpawn = src.distToSpawn < UNREACHABLE ? src.distToSpawn : 15;
+      const leadTime = minerReplacementLeadTime(minerBody, dSpawn);
+
+      const hasHealthyMiner = fleet.miners.some(
+        (m) => m.memory.sourceId === src.id && (m.spawning || (m.ticksToLive ?? 1500) > leadTime),
+      );
+      if (!hasHealthyMiner) {
+        if (room.energyAvailable < minerBody.cost) return false;
+        return spawn.spawnCreep(minerBody.parts, `m-${Game.time}`, {
+          memory: {
+            role: "miner",
+            sourceId: src.id,
+            containerPos: { x: container.pos.x, y: container.pos.y },
+          },
+        }) === OK;
+      }
+    }
+  }
+
+  // 4. Dedicated Haulers (sized from BFS round-trip transport capacity)
+  if (specializedSources.length > 0) {
+    const targetCarry = computeNeededHaulerCarry(specializedSources);
+    const activeCarry = fleet.haulers.reduce((sum, h) => sum + h.getActiveBodyparts(CARRY), 0);
+    if (activeCarry < targetCarry && fleet.haulers.length < MAX_HAULERS) {
+      const haulerBody = designHaulerBody(capBudget);
+      if (!haulerBody || room.energyAvailable < haulerBody.cost) return false;
+      return spawn.spawnCreep(haulerBody.parts, `h-${Game.time}`, {
+        memory: { role: "hauler", state: "pickup" },
+      }) === OK;
+    }
+  }
+
+  // 5. Workers:
+  //    - Before any containers are built: Milestone 1 Little's Law generalist sizing.
+  //    - Once specialized: consumer workers sized to absorb the room's surplus energy flow.
+  const allSpecialized = specializedSources.length === survey.sources.length && specializedSources.length > 0;
+  const workerBody = allSpecialized
+    ? designSpecialistWorkerBody(capBudget)
+    : designGeneralistBody(capBudget);
+  if (!workerBody) return false;
+
+  let targetWorkers: number;
+  if (allSpecialized) {
+    const surplusEnergyPerTick = specializedSources.length * SOURCE_ENERGY_PER_TICK * 0.85;
+    targetWorkers = Math.max(2, Math.min(4, Math.ceil(surplusEnergyPerTick / workerBody.workParts)));
+  } else {
+    const unspecialized = survey.sources.filter((s) => !buffers.sourceContainers.has(s.id));
+    const genCount = unspecialized.length > 0 ? computeTargetWorkers(unspecialized, workerBody) : 0;
+    const specCount = specializedSources.length > 0 ? 2 : 0;
+    targetWorkers = Math.min(MAX_GENERALIST_WORKERS, genCount + specCount);
+  }
+
+  if (fleet.workers.length >= targetWorkers) {
+    return false;
+  }
+  if (room.energyAvailable < workerBody.cost) {
     return false;
   }
 
-  const name = `w-${Game.time}`;
-  const result = spawn.spawnCreep(body.parts, name, {
+  // Avoid unused parameter warning while keeping plan available for future spawn-queue extensions.
+  void plan;
+
+  return spawn.spawnCreep(workerBody.parts, `w-${Game.time}`, {
     memory: { role: "worker", state: "harvest" },
-  });
-
-  return result === OK;
+  }) === OK;
 }

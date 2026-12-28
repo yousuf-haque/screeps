@@ -1,7 +1,11 @@
 import "./types";
 import { getBuildInfo } from "./buildInfo";
+import { findRoomBuffers } from "./economy/buffers";
+import { runHaulers } from "./economy/hauler";
+import { runMiners } from "./economy/miner";
 import { runSpawner } from "./economy/spawner";
 import { runWorkers } from "./economy/worker";
+import { drawPlanBlueprints, ensureConstructionSites, getRoomPlan } from "./room/planner";
 import { surveyRoom } from "./room/survey";
 import { flushTelemetrySegment, recordAndDrawTelemetry } from "./telemetry";
 import { initWasm } from "./wasm";
@@ -35,12 +39,30 @@ export function loop(): void {
     if (!room.controller?.my) continue;
 
     const survey = surveyRoom(room);
-    const workers = room.find(FIND_MY_CREEPS, {
-      filter: (c) => c.memory.role === "worker",
-    });
+    const plan = getRoomPlan(room, survey);
+    ensureConstructionSites(room, plan);
+    drawPlanBlueprints(room, plan);
 
-    const isSpawning = runSpawner(room, survey, workers.length);
-    const reports = runWorkers(room, survey, workers);
-    recordAndDrawTelemetry(room, survey, reports, isSpawning, Game.cpu.getUsed() - tickStart);
+    const buffers = findRoomBuffers(room, plan);
+    const myCreeps = room.find(FIND_MY_CREEPS);
+    const miners = myCreeps.filter((c) => c.memory.role === "miner");
+    const haulers = myCreeps.filter((c) => c.memory.role === "hauler");
+    const workers = myCreeps.filter((c) => !c.memory.role || c.memory.role === "worker");
+
+    const isSpawning = runSpawner(room, survey, plan, buffers, { miners, haulers, workers });
+    const reports = [
+      ...runMiners(miners),
+      ...runHaulers(room, buffers, haulers, workers),
+      ...runWorkers(room, survey, buffers, workers, haulers.length),
+    ];
+
+    recordAndDrawTelemetry(
+      room,
+      survey,
+      reports,
+      { miners: miners.length, haulers: haulers.length, workers: workers.length },
+      isSpawning,
+      Game.cpu.getUsed() - tickStart,
+    );
   }
 }
