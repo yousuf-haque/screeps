@@ -93,6 +93,11 @@ run = "node scripts/upload.ts"
 description = "Rebuild and deploy on source changes"
 run = "mise watch deploy"
 
+[tasks.docs]
+description = "Build WASM and serve the interactive HTML guides at http://127.0.0.1:4173/docs/"
+depends = ["build:wasm"]
+run = "node scripts/serve-docs.ts"
+
 [tasks.clean]
 description = "Remove build artifacts and generated WASM bindings"
 run = "rm -rf dist src/wasm target"

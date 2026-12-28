@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>00 · How Screeps Works (The Game as an Economy)</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <a href="./index.html">← all notes</a>
+      <span class="meta">Note 00 · Primer</span>
+    </header>
+
+    <main>
+      <div class="note-meta">
+        <span class="badge">Start Here</span>
+        <span class="tag">#screeps-basics</span>
+        <span class="tag">#economics</span>
+        <span class="tag">#architecture</span>
+      </div>
+      <h1>How Screeps Works: The Game as an Economy</h1>
+      <p class="subtitle">
+        A 3-minute orientation for anyone new to Screeps—explaining the game's core objects in plain English and
+        why it doubles as a laboratory for supply chains, computer science, and game theory.
+      </p>
+
+      <h2>You don't click units—you write the operating system for a tiny economy</h2>
+      <p>
+        <a href="https://screeps.com/" target="_blank" rel="noopener">Screeps</a> is an MMO strategy game where you
+        never click a mouse to move units. Instead, you upload a program whose <code>loop()</code> function runs
+        continuously on the game server—once every few seconds, called a <strong>tick</strong>—even while you sleep.
+      </p>
+      <p>
+        Your world is a grid of connected <strong>rooms</strong>, each <strong>50×50 tiles</strong> wide. Every tile
+        is either a <em>plain</em> (easy to walk on), a <em>swamp</em> (slow mud), or a <em>wall</em> (impassable
+        rock).
+      </p>
+
+      <h2>The four building blocks of a room</h2>
+      <div class="flow-strip" aria-label="Screeps core energy loop">
+        <span class="flow-node">Sources (Energy)</span>
+        <span class="flow-arrow">→</span>
+        <span class="flow-node">Creeps (Workers)</span>
+        <span class="flow-arrow">→</span>
+        <span class="flow-node">Spawn (Factory)</span>
+        <span class="flow-arrow">→</span>
+        <span class="flow-node">Controller (Tech Level)</span>
+      </div>
+
+      <table class="clean">
+        <thead>
+          <tr>
+            <th>Game Object</th>
+            <th>Plain-English Analogy</th>
+            <th>Why It Matters Economically</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Source</strong></td>
+            <td>A renewable oil well</td>
+            <td>Produces a steady flow of energy (3,000 energy every 300 ticks, or <strong>10 energy/tick</strong>). Energy is the currency of everything you build.</td>
+          </tr>
+          <tr>
+            <td><strong>Creep</strong></td>
+            <td>A programmable worker robot</td>
+            <td>Built out of modular body parts—like <code>WORK</code> (mine/build), <code>CARRY</code> (hold energy), and <code>MOVE</code> (walk). Each creep lives only <strong>1,500 ticks</strong>, then dies. It is a depreciating capital asset: it must earn back more than it cost to manufacture.</td>
+          </tr>
+          <tr>
+            <td><strong>Spawn</strong></td>
+            <td>Your robot factory</td>
+            <td>Turns stored energy into new creeps. At the start of the game, it holds up to <strong>300 energy</strong>. Bigger rooms add <em>Extensions</em> (extra batteries) so the spawn can build larger, more capable creeps.</td>
+          </tr>
+          <tr>
+            <td><strong>Room Controller</strong></td>
+            <td>Your town hall / tech tree</td>
+            <td>Pumping surplus energy into the controller raises your <strong>Room Control Level (RCL 1 → 8)</strong>, unlocking extensions, containers, roads, defensive towers, storage warehouses, and an inter-player trade market. If you ignore it for too long, it downgrades.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Why Screeps forces real computer science</h2>
+      <p>
+        Two hard constraints turn a cute robot game into a real systems engineering challenge:
+      </p>
+      <ul>
+        <li>
+          <strong>A strict CPU budget every tick:</strong> The server measures how many milliseconds your code takes
+          each tick. If you waste time recomputing the same map data over and over, your script gets paused mid-tick.
+          That makes <a href="https://en.wikipedia.org/wiki/Time_complexity" target="_blank" rel="noopener">algorithmic complexity</a>
+          and <a href="https://en.wikipedia.org/wiki/Cache_(computing)" target="_blank" rel="noopener">caching</a>
+          immediately visible in real numbers.
+        </li>
+        <li>
+          <strong>Two kinds of memory (RAM vs. Disk):</strong> Screeps gives you a global <code>Memory</code> object
+          that persists forever—but the server serializes and parses it as JSON <em>every single tick</em> on your CPU
+          bill. Meanwhile, normal variables in JavaScript live in fast RAM across ticks, until the server occasionally
+          restarts your VM (a <em>global reset</em>). Deciding what goes in fast ephemeral RAM vs. persistent
+          <code>Memory</code> is a classic systems tradeoff.
+        </li>
+      </ul>
+
+      <h2>Why this bot mixes TypeScript and Rust (WebAssembly)</h2>
+      <p>
+        We write almost all game logic in <strong>TypeScript</strong> because it is expressive, readable, and easy to
+        change. For heavy grid math—like scanning all 2,500 tiles of a room or finding optimal defensive walls—we have
+        a small <strong>Rust</strong> crate compiled to
+        <a href="https://en.wikipedia.org/wiki/WebAssembly" target="_blank" rel="noopener">WebAssembly (WASM)</a>.
+      </p>
+      <p>
+        Crossing from JavaScript into WebAssembly isn't free (copying data across the boundary costs a little time),
+        so we only put algorithms in Rust when the math is dense enough to earn its keep—and we measure instead of
+        guessing.
+      </p>
+
+      <div class="callout">
+        <strong>Ready for the first real system?</strong> Now that you know the pieces, jump into
+        <a href="./01-baseline-economy.html">Note 01: Terrain BFS, Little's Law &amp; the RCL 1 Baseline</a> to see
+        how we turn an empty 50×50 room into a working—and measurable—economy.
+      </div>
+
+      <section class="backlinks">
+        <h2>Continue Reading</h2>
+        <div class="backlink-grid">
+          <a class="backlink-card" href="./01-baseline-economy.html">
+            <div class="title">Next → Note 01: The RCL 1 Baseline</div>
+            <div class="desc">Measuring a room with BFS, sizing workers with Little's Law, and spotting our first bottleneck.</div>
+          </a>
+          <a class="backlink-card" href="https://docs.screeps.com/" target="_blank" rel="noopener">
+            <div class="title">Official Screeps Documentation ↗</div>
+            <div class="desc">Reference manual for the Screeps game mechanics and JavaScript API.</div>
+          </a>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,678 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>01 · Mapping a Room, Sizing a Workforce &amp; Spotting Our First Bottleneck</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <a href="./index.html">← all notes</a>
+      <span class="meta">Note 01 · Milestone 1</span>
+    </header>
+
+    <main>
+      <div class="note-meta">
+        <span class="badge">Note 01</span>
+        <span class="tag">#graphs</span>
+        <span class="tag">#queueing-theory</span>
+        <span class="tag">#supply-chains</span>
+        <span class="tag">#caching</span>
+      </div>
+      <h1>Mapping a Room, Sizing a Workforce, and Spotting Our First Bottleneck</h1>
+      <p class="subtitle">
+        You just landed in an empty Screeps room with one Spawn, two Energy Sources, and 300 energy. Every piece of
+        Milestone 1 exists to answer three concrete questions required to build—and measure—a working starter economy.
+      </p>
+
+      <div class="callout">
+        <strong>New to Screeps?</strong> Read the 3-minute
+        <a href="./00-how-screeps-works.html">Note 00: How Screeps Works</a> first if terms like
+        <em>tick</em>, <em>RCL</em>, or <em>Spawn</em> are unfamiliar.
+      </div>
+
+      <h2>1. Measuring True Commute Distance (Why We Use BFS)</h2>
+
+      <div class="framing">
+        <div class="framing-row">
+          <span class="framing-k">Current Goal</span>
+          <span>Know how expensive it is to harvest each Energy Source in the room, and how many workers can mine it at the same time.</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k q">The Question</span>
+          <span>We already know the exact <code>(x, y)</code> coordinates of our Spawn and Sources—so <strong>how many actual walking steps</strong> separate them once you detour around rock walls? And how many walkable tiles touch each Source?</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k why">Why It Matters</span>
+          <span>Straight-line distance lies. A Source 8 tiles away on the other side of a rock ridge might actually be a 28-tile walk. Guessing wrong means either under-staffing far mines (starving growth) or cramming 4 workers into a 1-tile cave entrance where 3 sit idle burning their 1,500-tick lifespan.</span>
+        </div>
+      </div>
+
+      <p>
+        Notice we are <strong>not</strong> using
+        <a href="https://en.wikipedia.org/wiki/Breadth-first_search" target="_blank" rel="noopener">Breadth-First Search (BFS)</a>
+        to "find" our Spawn—we already know where the Spawn sits. We use BFS to <strong>measure the true walking cost
+        of the entire room relative to the Spawn</strong> (and once relative to the Controller) in a single pass.
+      </p>
+      <p>
+        If your CS memory is rusty, picture <strong>dropping a pebble into a pond</strong> at the Spawn:
+      </p>
+      <ul>
+        <li>The Spawn tile gets distance <code>0</code>.</li>
+        <li>Every walkable tile touching it gets distance <code>1</code>.</li>
+        <li>Every unvisited walkable tile touching those gets distance <code>2</code>, rippling around rock walls until every reachable tile in the 50×50 room is labeled with its exact shortest walking distance.</li>
+      </ul>
+      <p>
+        Because creeps in Screeps can step diagonally in 1 tick just like moving sideways, each tile has
+        <strong>8 neighbors</strong> instead of 4 (called
+        <a href="https://en.wikipedia.org/wiki/Chebyshev_distance" target="_blank" rel="noopener">Chebyshev distance</a>).
+        Once that ripple finishes, looking up the commute to <em>any</em> Source—or any future building site—is a
+        single array lookup. Try drawing a wall across the room below and watch how straight-line closeness turns into
+        a long detour in our real compiled Rust/WASM BFS:
+      </p>
+
+      <div class="lab">
+        <div class="lab-header">
+          <span class="lab-title">Interactive Lab 1 · Live Rust/WASM Room Ripple (BFS)</span>
+          <span id="wasm-status" class="badge">loading wasm…</span>
+        </div>
+
+        <div class="controls">
+          <button class="tool active" data-tool="wall">Paint Wall</button>
+          <button class="tool" data-tool="plain">Erase Plain</button>
+          <button class="tool" data-tool="spawn">Move Spawn (Seed)</button>
+          <button class="tool" data-tool="source">Toggle Source</button>
+          <button class="tool" id="btn-reset">Reset Sample Room</button>
+        </div>
+
+        <div class="grid-layout">
+          <canvas id="bfs-canvas" width="500" height="500"></canvas>
+          <div class="inspector">
+            <strong>Live WASM Readout</strong>
+            <div class="row"><span class="label">BFS runtime</span><span id="stat-ms">—</span></div>
+            <div class="row"><span class="label">Hover (x, y)</span><span id="stat-xy">—</span></div>
+            <div class="row"><span class="label">Flat index</span><span id="stat-idx">—</span></div>
+            <div class="row"><span class="label">Walking dist</span><span id="stat-dist">—</span></div>
+            <div class="row"><span class="label">Open neighbors</span><span id="stat-slots">—</span></div>
+            <hr style="border: 0; border-top: 1px solid var(--border); margin: 0.25rem 0;" />
+            <strong>Sources Survey</strong>
+            <div id="stat-sources"></div>
+            <p style="margin: 0.3rem 0 0; color: var(--muted); font-size: 0.74rem; font-family: var(--sans);">
+              White square = Spawn (pebble drop, d=0). Yellow diamonds = Energy Sources. Try drawing a wall between
+              Spawn and S1 to see S1's true walking distance jump.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <details class="deep-dive">
+        <summary>CS Refresher: Why a flat array, a fixed queue, and heap caching?</summary>
+        <p>
+          <strong>Flat arrays &amp; cache locality:</strong> Instead of storing 2,500 separate JavaScript
+          <code>{ x, y, wall }</code> objects scattered around memory, we pack the 50×50 grid into a single flat
+          list of 2,500 bytes (<code>Uint8Array</code>), reading left-to-right, top-to-bottom—known as
+          <a href="https://en.wikipedia.org/wiki/Row-_and_column-major_order" target="_blank" rel="noopener">row-major order</a>
+          (<code>index = y * 50 + x</code>). Modern CPUs love sequential memory
+          (<a href="https://en.wikipedia.org/wiki/Locality_of_reference" target="_blank" rel="noopener">cache locality</a>),
+          and Screeps' <code>room.getTerrain().getRawBuffer()</code> already hands us this exact byte array.
+        </p>
+        <p>
+          <strong>Linear time &amp; no heap allocation:</strong> BFS visits each tile and its 8 edges at most once,
+          so its cost is <code>O(V + E)</code> (here ~2,500 tiles × 8 checks). In <code>crates/kernel/src/lib.rs</code>,
+          the <a href="https://en.wikipedia.org/wiki/Queue_(abstract_data_type)" target="_blank" rel="noopener">FIFO queue</a>
+          is a fixed 2,500-slot array on the stack—since no tile enters twice, it can never overflow.
+        </p>
+        <p>
+          <strong>Why not save the map in Screeps' <code>Memory</code>?</strong> Screeps parses <code>Memory</code>
+          from JSON every tick on your CPU bill. Terrain never changes, so <code>src/room/survey.ts</code> caches
+          the result in normal JavaScript RAM
+          (<a href="https://en.wikipedia.org/wiki/Memoization" target="_blank" rel="noopener">memoization</a>),
+          paying the BFS cost only once per server restart.
+        </p>
+        <p>
+          <strong>Honest WASM check:</strong> Screeps' built-in pathfinder is great for moving <em>one</em> creep to
+          <em>one</em> goal (so we still use <code>creep.moveTo()</code>), but it has no one-to-all room flood-fill.
+          Running BFS once per restart in Rust doesn't pay back WASM's boot cost by itself yet—it sets up the shared
+          2,500-byte grid pipeline for much heavier Phase 2–4 algorithms (min-cut walls, distance transforms, flow
+          fields, and combat search).
+        </p>
+      </details>
+
+      <h2>2. Sizing the Workforce (Little's Law &amp; the Walking Tax)</h2>
+
+      <div class="framing">
+        <div class="framing-row">
+          <span class="framing-k">Current Goal</span>
+          <span>Keep every Energy Source harvested near its 10 energy/tick limit without wasting energy building redundant workers.</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k q">The Question</span>
+          <span>Now that BFS gave us each Source's true walking distance and open harvest slots, <strong>how many workers should we spawn</strong>—and what body parts should they have?</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k why">Why It Matters</span>
+          <span>Every creep costs 200–250 energy up front and vanishes after 1,500 ticks. Spawn too few and free energy goes uncollected (slowing RCL progress); spawn too many and workers pile into queues or spend more energy replacing themselves than they produce.</span>
+        </div>
+      </div>
+
+      <p>
+        At RCL 1, you can't build storage containers or roads yet, so every worker has to be a
+        <strong>generalist</strong>: walk to a Source, mine until full, walk back, spend the energy, and repeat.
+        Instead of hardcoding a guess like <em>"always spawn 4 workers"</em>, we answer the sizing question with
+        <a href="https://en.wikipedia.org/wiki/Little%27s_law" target="_blank" rel="noopener">Little's Law</a>.
+      </p>
+      <p>
+        Think of a coffee shop with <strong>2 espresso machines</strong> (our source's open harvest slots). If a
+        barista only spends <strong>25% of their loop</strong> at the machine—and the other 75% walking drinks out
+        to tables—then <strong>8 baristas</strong> can share those 2 machines without causing a line. Our spawner
+        (<code>src/economy/spawner.ts</code>) computes that exact loop from our BFS distances, capped by the source's
+        hard regeneration limit of <strong>10 energy/tick</strong> (the binding limit in the
+        <a href="https://en.wikipedia.org/wiki/Theory_of_constraints" target="_blank" rel="noopener">Theory of Constraints</a>).
+      </p>
+
+      <div class="lab">
+        <div class="lab-header">
+          <span class="lab-title">Interactive Lab 2 · Where Does a Worker's Lifetime Go?</span>
+          <span class="badge">Matches src/economy/spawner.ts</span>
+        </div>
+
+        <div class="slider-grid">
+          <div class="slider-field">
+            <label><span>One-way walking distance</span><span id="lbl-dist">15 tiles</span></label>
+            <input id="in-dist" type="range" min="3" max="45" value="15" />
+          </div>
+          <div class="slider-field">
+            <label><span>Open harvest slots at source</span><span id="lbl-slots">2 slots</span></label>
+            <input id="in-slots" type="range" min="1" max="5" value="2" />
+          </div>
+          <div class="slider-field">
+            <label><span>Worker body preset</span></label>
+            <select id="in-body">
+              <option value="200">[W, C, M] · 200e (cold-start, slow when loaded)</option>
+              <option value="250" selected>[W, C, M, M] · 250e (RCL 1 full speed)</option>
+              <option value="500">2×[W, C, M, M] · 500e (RCL 2 double size)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="stacked-bar" aria-label="Time split">
+          <div id="bar-mine" class="seg-mine"></div>
+          <div id="bar-walk" class="seg-walk"></div>
+          <div id="bar-work" class="seg-work"></div>
+        </div>
+        <div class="legend">
+          <span><span class="dot seg-mine"></span>Mining: <strong id="pct-mine">—</strong></span>
+          <span><span class="dot seg-walk"></span>Walking (waste): <strong id="pct-walk">—</strong></span>
+          <span><span class="dot seg-work"></span>Upgrading / Work: <strong id="pct-work">—</strong></span>
+        </div>
+
+        <div class="metric-cards">
+          <div class="metric-card">
+            <div class="k">Cycle Length</div>
+            <div class="v" id="out-cycle">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">Energy / Worker-Tick</div>
+            <div class="v" id="out-rate">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">Little's Law Target</div>
+            <div class="v" id="out-workers">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">1500t Lifetime ROI</div>
+            <div class="v" id="out-roi">—</div>
+          </div>
+        </div>
+      </div>
+
+      <p>
+        <strong>What this lab reveals (our first real bottleneck):</strong> Drag <strong>One-way walking distance</strong>
+        from <code>5</code> to <code>35</code> tiles. Watch the red <em>Walking</em> bar grow until nearly half the
+        robot's short life is spent commuting—carrying expensive <code>WORK</code> tools back and forth while doing
+        zero work! That wasted <a href="https://en.wikipedia.org/wiki/Opportunity_cost" target="_blank" rel="noopener">opportunity cost</a>
+        is why Adam Smith celebrated the
+        <a href="https://en.wikipedia.org/wiki/Division_of_labour" target="_blank" rel="noopener">division of labor</a>,
+        and it sets up <strong>Note 02</strong>: splitting workers into stationary miners and lightweight haulers.
+      </p>
+
+      <details class="deep-dive">
+        <summary>Economics &amp; Mechanics Refresher: Fatigue, Depreciation, and Swamps</summary>
+        <p>
+          <strong>Why 250 energy beats 200 energy:</strong> Every non-<code>MOVE</code> body part creates drag
+          ("fatigue") when stepping onto a plain tile. A <code>[WORK, CARRY, MOVE]</code> creep (200 energy) has
+          two heavy parts and only one leg, so when loaded it has to rest every other tick (2 ticks per tile).
+          Spending 50 extra energy for a second <code>MOVE</code> part (<code>[WORK, CARRY, MOVE, MOVE]</code>)
+          doubles its loaded walking speed—cutting the red bar in half. We keep the 200-energy body purely as an
+          emergency cold-start fallback if the room ever crashes to 0 creeps.
+        </p>
+        <p>
+          <strong>Depreciation (ROI):</strong> Every creep vanishes after 1,500 ticks
+          (<a href="https://en.wikipedia.org/wiki/Depreciation" target="_blank" rel="noopener">depreciation</a>).
+          Lifetime ROI above measures how many times over a worker pays back its manufacturing cost before dying.
+        </p>
+        <p>
+          <strong>A deliberate simplification:</strong> Unweighted BFS counts every tile as 1 step, even though
+          swamps cost 5× more fatigue than plains. Watching our live room HUD drift from this prediction on swampy
+          maps is what motivates upgrading BFS to
+          <a href="https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm" target="_blank" rel="noopener">weighted Dijkstra</a>
+          later.
+        </p>
+      </details>
+
+      <h2>3. Deciding Where Energy Goes (Pull-Based Demand Ledger)</h2>
+
+      <div class="framing">
+        <div class="framing-row">
+          <span class="framing-k">Current Goal</span>
+          <span>Turn harvested energy into survival (replacing dying creeps) and growth (buildings &amp; RCL upgrades) without ever deadlocking.</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k q">The Question</span>
+          <span>Once a worker finishes mining and has 50 energy in its pockets, <strong>which task should it spend that energy on right now?</strong></span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k why">Why It Matters</span>
+          <span>Hardcoding fixed job titles ("2 builders, 2 upgraders") creates fragile push systems: builders sit idle as soon as buildings finish, or upgraders keep feeding the Controller while your Spawn runs dry and can't replace dying creeps—causing colony collapse.</span>
+        </div>
+      </div>
+
+      <p>
+        Instead of fixed job titles, every worker is interchangeable. Each creep runs a minimal 2-state
+        <a href="https://en.wikipedia.org/wiki/Finite-state_machine" target="_blank" rel="noopener">finite-state machine</a>
+        (<code>harvest</code> until full → <code>work</code> until empty) and <strong>pulls</strong> whatever job
+        currently has the highest economic urgency from one shared <strong>Demand Ledger</strong>
+        (<a href="https://en.wikipedia.org/wiki/Push%E2%80%93pull_strategy" target="_blank" rel="noopener">pull strategy</a>):
+      </p>
+
+      <table class="clean">
+        <thead>
+          <tr>
+            <th>Priority</th>
+            <th>Job</th>
+            <th>Why It Ranks Here</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>1</code></td>
+            <td><strong>Refill Spawn &amp; Extensions</strong></td>
+            <td>Survival first—without energy to replace dying creeps, the whole economy collapses.</td>
+          </tr>
+          <tr>
+            <td><code>2</code></td>
+            <td><strong>Controller Downgrade Guard</strong></td>
+            <td>Protects your tech level if the controller's countdown timer drops below 3,000 ticks.</td>
+          </tr>
+          <tr>
+            <td><code>3</code></td>
+            <td><strong>Build Construction Sites</strong></td>
+            <td>Capital investment—expands room capacity and unlocks better infrastructure.</td>
+          </tr>
+          <tr>
+            <td><code>4</code></td>
+            <td><strong>Upgrade Controller</strong></td>
+            <td>Infinite sink for surplus energy—turns leftover production into long-term growth.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>4. Closing the Loop: Measuring Reality vs. Theory</h2>
+
+      <div class="framing">
+        <div class="framing-row">
+          <span class="framing-k">Current Goal</span>
+          <span>Verify whether our RCL 1 model actually behaves the way we predicted—and catch bottlenecks with data instead of guesswork.</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k q">The Question</span>
+          <span>In a live Screeps room, <strong>what percentage of ticks are our workers actually mining, walking, working, or sitting idle?</strong></span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k why">Why It Matters</span>
+          <span>Without instrumentation, optimization is blind. Measuring our real baseline walking % and harvest rate gives us a concrete before/after benchmark when we introduce containers and haulers in Note 02.</span>
+        </div>
+      </div>
+
+      <p>
+        Every tick, <code>src/telemetry.ts</code> records each worker's actual action in a rolling 100-tick heap
+        window and paints a compact HUD right onto the room via <code>RoomVisual</code>, alongside each Source's
+        BFS distances and open slots.
+      </p>
+
+      <section class="backlinks">
+        <h2>Explore These Concepts Further</h2>
+        <div class="backlink-grid">
+          <a class="backlink-card" href="https://www.redblobgames.com/pathfinding/a-star/introduction.html" target="_blank" rel="noopener">
+            <div class="title">Red Blob Games: Visual Pathfinding Guide ↗</div>
+            <div class="desc">The friendliest interactive walkthrough of BFS, Dijkstra, and A* on grids.</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Little%27s_law" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Little's Law ↗</div>
+            <div class="desc">The surprisingly universal formula linking queue size, throughput, and cycle time.</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Division_of_labour" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Division of Labor ↗</div>
+            <div class="desc">Why splitting generalists into specialists multiplies output (setup for Note 02).</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Push%E2%80%93pull_strategy" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Push vs. Pull Systems ↗</div>
+            <div class="desc">How demand-driven "pull" systems avoid idle capacity and bottlenecks.</div>
+          </a>
+        </div>
+      </section>
+
+      <section class="backlinks">
+        <h2>Where This Lives in the Codebase</h2>
+        <div class="backlink-grid">
+          <div class="backlink-card">
+            <div class="title">Rust Grid Kernel</div>
+            <div class="desc"><code>crates/kernel/src/lib.rs</code> — <code>bfs_distances</code> &amp; <code>count_open_neighbors</code>.</div>
+          </div>
+          <div class="backlink-card">
+            <div class="title">Economy &amp; Telemetry</div>
+            <div class="desc"><code>src/room/survey.ts</code>, <code>src/economy/{demands,spawner,worker}.ts</code>, <code>src/telemetry.ts</code>.</div>
+          </div>
+          <a class="backlink-card" href="./00-how-screeps-works.html">
+            <div class="title">← Note 00: How Screeps Works</div>
+            <div class="desc">Revisit the high-level game mechanics and why Screeps is an economics sandbox.</div>
+          </a>
+        </div>
+      </section>
+    </main>
+
+    <script type="module">
+      import initWasm, { bfs_distances, count_open_neighbors } from "../src/wasm/screeps_kernel.js";
+
+      // --- Lab 1: Live Rust/WASM 50x50 BFS Canvas ---
+      const SIZE = 50;
+      const UNREACHABLE = 255;
+      const canvas = document.getElementById("bfs-canvas");
+      const ctx = canvas.getContext("2d");
+      const statusEl = document.getElementById("wasm-status");
+
+      let terrain = new Uint8Array(SIZE * SIZE);
+      let spawn = { x: 25, y: 24 };
+      let sources = [
+        { x: 11, y: 14 },
+        { x: 38, y: 35 },
+      ];
+      let distGrid = new Uint8Array(SIZE * SIZE).fill(UNREACHABLE);
+      let activeTool = "wall";
+      let painting = false;
+      let wasmReady = false;
+
+      function seedSampleRoom() {
+        terrain.fill(0);
+        for (let i = 0; i < SIZE; i++) {
+          if (i < 20 || i > 29) {
+            terrain[i] = 1;
+            terrain[(SIZE - 1) * SIZE + i] = 1;
+            terrain[i * SIZE] = 1;
+            terrain[i * SIZE + (SIZE - 1)] = 1;
+          }
+        }
+        const blobs = [
+          [18, 12, 5],
+          [18, 18, 4],
+          [18, 24, 3],
+          [32, 22, 5],
+          [31, 29, 4],
+          [10, 34, 6],
+          [39, 13, 5],
+        ];
+        for (const [cx, cy, r] of blobs) {
+          for (let y = 1; y < SIZE - 1; y++) {
+            for (let x = 1; x < SIZE - 1; x++) {
+              const dx = x - cx;
+              const dy = y - cy;
+              if (dx * dx + dy * dy <= r * r) {
+                terrain[y * SIZE + x] = 1;
+              }
+            }
+          }
+        }
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = 11 + dx;
+            const ny = 14 + dy;
+            terrain[ny * SIZE + nx] = dx <= 0 && !(dx === 0 && dy === 0) ? 1 : 0;
+          }
+        }
+        terrain[14 * SIZE + 11] = 0;
+        terrain[24 * SIZE + 25] = 0;
+        terrain[35 * SIZE + 38] = 0;
+        spawn = { x: 25, y: 24 };
+        sources = [
+          { x: 11, y: 14 },
+          { x: 38, y: 35 },
+        ];
+      }
+
+      function minNeighborDist(grid, x, y) {
+        let best = UNREACHABLE;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = x + dx;
+            const ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= SIZE || ny >= SIZE) continue;
+            const d = grid[ny * SIZE + nx];
+            if (d < best) best = d;
+          }
+        }
+        return best;
+      }
+
+      function recomputeBfs() {
+        if (!wasmReady) return;
+        const t0 = performance.now();
+        distGrid = bfs_distances(terrain, new Uint8Array([spawn.x, spawn.y]));
+        const elapsed = performance.now() - t0;
+        document.getElementById("stat-ms").textContent = `${(elapsed * 1000).toFixed(0)} µs`;
+
+        const srcContainer = document.getElementById("stat-sources");
+        srcContainer.innerHTML = "";
+        sources.forEach((s, idx) => {
+          const slots = count_open_neighbors(terrain, s.x, s.y);
+          const dist = minNeighborDist(distGrid, s.x, s.y);
+          const row = document.createElement("div");
+          row.className = "row";
+          row.innerHTML = `<span class="label">S${idx + 1} (${s.x},${s.y})</span><span>slots:${slots} d:${dist === UNREACHABLE ? "∞" : dist}</span>`;
+          srcContainer.appendChild(row);
+        });
+
+        renderCanvas();
+      }
+
+      function renderCanvas() {
+        const cell = canvas.width / SIZE;
+        let maxD = 1;
+        for (let i = 0; i < distGrid.length; i++) {
+          if (distGrid[i] < UNREACHABLE && distGrid[i] > maxD) maxD = distGrid[i];
+        }
+
+        for (let y = 0; y < SIZE; y++) {
+          for (let x = 0; x < SIZE; x++) {
+            const idx = y * SIZE + x;
+            if ((terrain[idx] & 1) !== 0) {
+              ctx.fillStyle = "#1e293b";
+            } else if (distGrid[idx] === UNREACHABLE) {
+              ctx.fillStyle = "#475569";
+            } else {
+              const t = distGrid[idx] / maxD;
+              const hue = 42 + t * 175;
+              const light = 72 - t * 34;
+              ctx.fillStyle = `hsl(${hue}, 72%, ${light}%)`;
+            }
+            ctx.fillRect(x * cell, y * cell, cell, cell);
+          }
+        }
+
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = "#0f172a";
+        ctx.lineWidth = 2;
+        ctx.fillRect(spawn.x * cell + 1, spawn.y * cell + 1, cell - 2, cell - 2);
+        ctx.strokeRect(spawn.x * cell + 1, spawn.y * cell + 1, cell - 2, cell - 2);
+
+        for (const s of sources) {
+          const cx = (s.x + 0.5) * cell;
+          const cy = (s.y + 0.5) * cell;
+          const r = cell * 0.45;
+          ctx.fillStyle = "#facc15";
+          ctx.strokeStyle = "#78350f";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy - r);
+          ctx.lineTo(cx + r, cy);
+          ctx.lineTo(cx, cy + r);
+          ctx.lineTo(cx - r, cy);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      function tileFromEvent(e) {
+        const rect = canvas.getBoundingClientRect();
+        const x = Math.floor(((e.clientX - rect.left) / rect.width) * SIZE);
+        const y = Math.floor(((e.clientY - rect.top) / rect.height) * SIZE);
+        return {
+          x: Math.max(0, Math.min(SIZE - 1, x)),
+          y: Math.max(0, Math.min(SIZE - 1, y)),
+        };
+      }
+
+      function applyTool(x, y, isClick) {
+        const idx = y * SIZE + x;
+        if (activeTool === "wall") {
+          terrain[idx] = 1;
+        } else if (activeTool === "plain") {
+          terrain[idx] = 0;
+        } else if (activeTool === "spawn") {
+          terrain[idx] = 0;
+          spawn = { x, y };
+        } else if (activeTool === "source" && isClick) {
+          const existing = sources.findIndex((s) => s.x === x && s.y === y);
+          if (existing >= 0) {
+            sources.splice(existing, 1);
+          } else {
+            terrain[idx] = 0;
+            sources.push({ x, y });
+          }
+        }
+        recomputeBfs();
+      }
+
+      function updateHover(x, y) {
+        const idx = y * SIZE + x;
+        document.getElementById("stat-xy").textContent = `(${x}, ${y})`;
+        document.getElementById("stat-idx").textContent = String(idx);
+        const d = distGrid[idx];
+        document.getElementById("stat-dist").textContent = d === UNREACHABLE ? "∞ (wall)" : `${d} steps`;
+        if (wasmReady) {
+          document.getElementById("stat-slots").textContent = `${count_open_neighbors(terrain, x, y)} / 8`;
+        }
+      }
+
+      canvas.addEventListener("pointerdown", (e) => {
+        painting = true;
+        canvas.setPointerCapture(e.pointerId);
+        const { x, y } = tileFromEvent(e);
+        applyTool(x, y, true);
+        updateHover(x, y);
+      });
+      canvas.addEventListener("pointermove", (e) => {
+        const { x, y } = tileFromEvent(e);
+        if (painting && activeTool !== "source") applyTool(x, y, false);
+        updateHover(x, y);
+      });
+      canvas.addEventListener("pointerup", () => {
+        painting = false;
+      });
+
+      document.querySelectorAll("button.tool[data-tool]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("button.tool[data-tool]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          activeTool = btn.dataset.tool;
+        });
+      });
+
+      document.getElementById("btn-reset").addEventListener("click", () => {
+        seedSampleRoom();
+        recomputeBfs();
+      });
+
+      seedSampleRoom();
+      try {
+        await initWasm();
+        wasmReady = true;
+        statusEl.textContent = "screeps_kernel.wasm live";
+        recomputeBfs();
+      } catch (err) {
+        statusEl.className = "status-err";
+        statusEl.textContent = `WASM failed (serve via "mise run docs"): ${err.message}`;
+      }
+
+      // --- Lab 2: Generalist Cycle-Time & Little's Law Simulator ---
+      const BODY_PRESETS = {
+        200: { cost: 200, work: 1, carry: 1, move: 1 },
+        250: { cost: 250, work: 1, carry: 1, move: 2 },
+        500: { cost: 500, work: 2, carry: 2, move: 4 },
+      };
+
+      const inDist = document.getElementById("in-dist");
+      const inSlots = document.getElementById("in-slots");
+      const inBody = document.getElementById("in-body");
+
+      function updateEconomyLab() {
+        const dist = Number(inDist.value);
+        const slots = Number(inSlots.value);
+        const body = BODY_PRESETS[inBody.value];
+
+        document.getElementById("lbl-dist").textContent = `${dist} tiles`;
+        document.getElementById("lbl-slots").textContent = `${slots} slot${slots === 1 ? "" : "s"}`;
+
+        const cap = body.carry * 50;
+        const loadedT = Math.ceil((body.work + body.carry) / body.move);
+        const emptyT = Math.ceil(body.work / body.move);
+
+        const harvestTicks = Math.ceil(cap / (body.work * 2));
+        const travelTicks = dist * (loadedT + emptyT);
+        const spendTicks = Math.ceil(cap / body.work);
+        const total = harvestTicks + travelTicks + spendTicks;
+
+        const minePct = (harvestTicks / total) * 100;
+        const walkPct = (travelTicks / total) * 100;
+        const workPct = (spendTicks / total) * 100;
+
+        document.getElementById("bar-mine").style.width = `${minePct}%`;
+        document.getElementById("bar-walk").style.width = `${walkPct}%`;
+        document.getElementById("bar-work").style.width = `${workPct}%`;
+
+        document.getElementById("pct-mine").textContent = `${Math.round(minePct)}% (${harvestTicks}t)`;
+        document.getElementById("pct-walk").textContent = `${Math.round(walkPct)}% (${travelTicks}t)`;
+        document.getElementById("pct-work").textContent = `${Math.round(workPct)}% (${spendTicks}t)`;
+
+        const ratePerWorker = cap / total;
+        const supplyDemand = Math.ceil(10 / ratePerWorker);
+        const slotCap = Math.max(slots, Math.floor(slots / (harvestTicks / total)));
+        const target = Math.min(supplyDemand, slotCap);
+        const lifetimeDelivered = (1500 / total) * cap;
+        const roi = lifetimeDelivered / body.cost;
+
+        document.getElementById("out-cycle").textContent = `${total} ticks`;
+        document.getElementById("out-rate").textContent = `${ratePerWorker.toFixed(2)} e/t`;
+        document.getElementById("out-workers").textContent = `${target} workers`;
+        document.getElementById("out-roi").textContent = `${roi.toFixed(1)}×`;
+      }
+
+      inDist.addEventListener("input", updateEconomyLab);
+      inSlots.addEventListener("input", updateEconomyLab);
+      inBody.addEventListener("change", updateEconomyLab);
+      updateEconomyLab();
+    </script>
+  </body>
+</html>
