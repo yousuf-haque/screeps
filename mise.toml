@@ -26,7 +26,7 @@ run = [
 ]
 
 [tasks."build:ts"]
-description = "Bundle TypeScript + emit WASM binary into dist/"
+description = "Bundle TypeScript + emit WASM binary and build_info.js into dist/"
 depends = ["build:wasm"]
 sources = [
   "src/**/*.ts",
@@ -34,10 +34,14 @@ sources = [
   "rollup.config.ts",
   "tsconfig.json",
   "package.json",
+  ".git/HEAD",
+  ".git/index",
+  ".git/refs/heads/**",
 ]
 outputs = [
   "dist/main.js",
   "dist/main.js.map",
+  "dist/build_info.js",
   "dist/screeps_kernel.wasm",
 ]
 run = "pnpm exec rollup -c rollup.config.ts"

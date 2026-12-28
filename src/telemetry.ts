@@ -1,3 +1,4 @@
+import { getBuildInfo } from "./buildInfo";
 import type { WorkerTickReport } from "./economy/worker";
 import type { RoomSurvey } from "./room/survey";
 
@@ -79,14 +80,15 @@ function drawHud(room: Room, survey: RoomSurvey, history: readonly TickSample[],
   const totalActions = Math.max(1, harvest + travel + work + idle);
   const pct = (x: number) => `${Math.round((x / totalActions) * 100)}%`;
 
+  const build = getBuildInfo();
   const lines = [
-    `RCL ${room.controller?.level ?? 0} | Workers: ${workerCount} | E: ${room.energyAvailable}/${room.energyCapacityAvailable}`,
+    `RCL ${room.controller?.level ?? 0} | ${build.sha} | Workers: ${workerCount} | E: ${room.energyAvailable}/${room.energyCapacityAvailable}`,
     `Harvest: ${(energy / n).toFixed(1)} e/t | Spawn util: ${Math.round((spawnTicks / n) * 100)}%`,
     `Time: mine ${pct(harvest)} · walk ${pct(travel)} · work ${pct(work)} · idle ${pct(idle)}`,
-    `CPU avg: ${(cpuSum / n).toFixed(2)} (${n}t window)`,
+    `CPU avg: ${(cpuSum / n).toFixed(2)} (${n}t) · built ${build.builtAt}`,
   ];
 
-  v.rect(0.5, 0.5, 16.5, lines.length * 0.9 + 0.6, {
+  v.rect(0.5, 0.5, 19.5, lines.length * 0.9 + 0.6, {
     fill: "#0f172a",
     opacity: 0.78,
     stroke: "#334155",

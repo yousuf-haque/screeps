@@ -1,4 +1,5 @@
 import "./types";
+import { getBuildInfo } from "./buildInfo";
 import { runSpawner } from "./economy/spawner";
 import { runWorkers } from "./economy/worker";
 import { surveyRoom } from "./room/survey";
@@ -22,8 +23,9 @@ export function loop(): void {
   if (!booted) {
     initWasm();
     booted = true;
+    const build = getBuildInfo();
     const initCpu = (Game.cpu.getUsed() - tickStart).toFixed(2);
-    console.log(`[boot] WASM kernel ready in ${initCpu} CPU (tick ${Game.time})`);
+    console.log(`[boot] ${build.sha} (${build.builtAt}) · WASM kernel ready in ${initCpu} CPU (tick ${Game.time})`);
   }
 
   cleanupDeadCreeps();
