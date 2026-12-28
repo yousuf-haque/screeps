@@ -1,0 +1,280 @@
+import { count_open_neighbors, ROOM_SIZE, UNREACHABLE } from "../wasm";
+import type { RoomSurvey } from "./survey";
+
+export interface GridPoint {
+  x: number;
+  y: number;
+}
+
+export interface SourceContainerPlan extends GridPoint {
+  sourceId: string;
+}
+
+export interface RoomPlan {
+  sourceContainers: SourceContainerPlan[];
+  controllerContainer?: GridPoint;
+  /** Up to 10 checkerboard extension slots for RCL 2-3, sorted nearest/most open first. */
+  extensions: GridPoint[];
+}
+
+export interface RoomPlanInput {
+  terrain: Uint8Array;
+  spawnPos?: GridPoint;
+  controllerPos?: GridPoint;
+  sources: readonly { id: string; x: number; y: number }[];
+  spawnDistGrid: Uint8Array;
+  controllerDistGrid: Uint8Array;
+  distanceTransform: Uint8Array;
+}
+
+const PLAN_MAX_EXTENSIONS = 10;
+const PLACE_INTERVAL_TICKS = 20;
+
+const planCache = new Map<string, RoomPlan>();
+const lastPlacedTick = new Map<string, number>();
+
+function keyOf(x: number, y: number): number {
+  return y * ROOM_SIZE + x;
+}
+
+function isBuildable(terrain: Uint8Array, x: number, y: number): boolean {
+  if (x <= 1 || y <= 1 || x >= ROOM_SIZE - 2 || y >= ROOM_SIZE - 2) return false;
+  return (terrain[keyOf(x, y)] & 1) === 0;
+}
+
+function chebyshev(a: GridPoint, b: GridPoint): number {
+  return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
+}
+
+/**
+ * Pure spatial planner using our Rust/WASM BFS grids and 2D Distance Transform:
+ *  1. Source Containers: each Source's buildable neighbor with minimum BFS distance to Spawn.
+ *  2. Controller Container: buildable tile at range 2 from Controller minimizing haul distance
+ *     while preferring open neighbors so multiple upgraders can share it.
+ *  3. Extensions: walkable checkerboard (`(x + y) % 2 === parity`) near Spawn, scored by BFS
+ *     distance + Distance Transform clearing depth so creeps never get trapped.
+ */
+export function computeRoomPlan(input: RoomPlanInput): RoomPlan {
+  const { terrain, spawnPos, controllerPos, sources, spawnDistGrid, controllerDistGrid, distanceTransform } = input;
+  const reserved = new Set<number>();
+
+  if (spawnPos) reserved.add(keyOf(spawnPos.x, spawnPos.y));
+  if (controllerPos) reserved.add(keyOf(controllerPos.x, controllerPos.y));
+  for (const s of sources) reserved.add(keyOf(s.x, s.y));
+
+  // 1. Source Containers
+  const sourceContainers: SourceContainerPlan[] = [];
+  for (const src of sources) {
+    let best: GridPoint | undefined;
+    let bestScore = Infinity;
+
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const nx = src.x + dx;
+        const ny = src.y + dy;
+        if (!isBuildable(terrain, nx, ny)) continue;
+        const idx = keyOf(nx, ny);
+        if (reserved.has(idx)) continue;
+
+        const dSpawn = spawnDistGrid[idx];
+        if (dSpawn >= UNREACHABLE) continue;
+        const dCtrl = controllerDistGrid[idx];
+        const isSwamp = (terrain[idx] & 2) !== 0 ? 0.5 : 0;
+        const score = dSpawn * 10 + dCtrl * 0.1 + isSwamp;
+
+        if (score < bestScore) {
+          bestScore = score;
+          best = { x: nx, y: ny };
+        }
+      }
+    }
+
+    if (best) {
+      sourceContainers.push({ sourceId: src.id, x: best.x, y: best.y });
+      reserved.add(keyOf(best.x, best.y));
+    }
+  }
+
+  // 2. Controller Container (prefer range 2 from Controller so up to 8 upgraders can stand around it)
+  let controllerContainer: GridPoint | undefined;
+  if (controllerPos) {
+    let bestScore = Infinity;
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        const range = Math.max(Math.abs(dx), Math.abs(dy));
+        if (range < 2 || range > 3) continue;
+        const nx = controllerPos.x + dx;
+        const ny = controllerPos.y + dy;
+        if (!isBuildable(terrain, nx, ny)) continue;
+        const idx = keyOf(nx, ny);
+        if (reserved.has(idx)) continue;
+
+        const dSpawn = spawnDistGrid[idx];
+        if (dSpawn >= UNREACHABLE) continue;
+        const openN = count_open_neighbors(terrain, nx, ny);
+        const rangePenalty = range === 2 ? 0 : 4;
+        const score = dSpawn + rangePenalty - openN * 0.6;
+
+        if (score < bestScore) {
+          bestScore = score;
+          controllerContainer = { x: nx, y: ny };
+        }
+      }
+    }
+    if (controllerContainer) {
+      reserved.add(keyOf(controllerContainer.x, controllerContainer.y));
+    }
+  }
+
+  // 3. Checkerboard Extensions around Spawn using Distance Transform clearing depth
+  const extensions: GridPoint[] = [];
+  if (spawnPos) {
+    const parity = (spawnPos.x + spawnPos.y) % 2;
+    const candidates: { x: number; y: number; score: number }[] = [];
+
+    for (let y = 2; y < ROOM_SIZE - 2; y++) {
+      for (let x = 2; x < ROOM_SIZE - 2; x++) {
+        if ((x + y) % 2 !== parity) continue;
+        if (!isBuildable(terrain, x, y)) continue;
+        const idx = keyOf(x, y);
+        if (reserved.has(idx)) continue;
+
+        const dSpawn = spawnDistGrid[idx];
+        if (dSpawn < 2 || dSpawn > 14 || dSpawn >= UNREACHABLE) continue;
+
+        // Keep breathing room around Sources and Controller so mining/upgrading lanes stay clear.
+        const pos = { x, y };
+        if (sources.some((s) => chebyshev(pos, s) <= 2)) continue;
+        if (controllerPos && chebyshev(pos, controllerPos) <= 2) continue;
+
+        const dt = distanceTransform[idx];
+        const swampPenalty = (terrain[idx] & 2) !== 0 ? 3 : 0;
+        // Prefer close to Spawn inside open clearings (higher `dt` = deeper inside an open plain).
+        const score = dSpawn * 2 - Math.min(dt, 6) * 0.75 + swampPenalty;
+        candidates.push({ x, y, score });
+      }
+    }
+
+    candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+    for (const c of candidates.slice(0, PLAN_MAX_EXTENSIONS)) {
+      extensions.push({ x: c.x, y: c.y });
+    }
+  }
+
+  return { sourceContainers, controllerContainer, extensions };
+}
+
+/** Heap-cached room plan computed once per global reset. */
+export function getRoomPlan(room: Room, survey: RoomSurvey): RoomPlan {
+  const cached = planCache.get(room.name);
+  if (cached) return cached;
+
+  const plan = computeRoomPlan({
+    terrain: survey.terrain,
+    spawnPos: survey.spawnPos,
+    controllerPos: survey.controllerPos,
+    sources: survey.sources,
+    spawnDistGrid: survey.spawnDistGrid,
+    controllerDistGrid: survey.controllerDistGrid,
+    distanceTransform: survey.distanceTransform,
+  });
+
+  planCache.set(room.name, plan);
+  return plan;
+}
+
+function hasStructureOrSite(room: Room, x: number, y: number, type: BuildableStructureConstant): boolean {
+  const structures = room.lookForAt(LOOK_STRUCTURES, x, y);
+  if (structures.some((s) => s.structureType === type)) return true;
+  const sites = room.lookForAt(LOOK_CONSTRUCTION_SITES, x, y);
+  return sites.some((s) => s.structureType === type);
+}
+
+/**
+ * Throttled construction-site placement in strict economic order:
+ *  Stage 1: Extensions (fast 600e each; raising capacity 300 -> 550 unlocks 5-WORK miners!)
+ *  Stage 2: Source Containers (once RCL 2 Extensions are built)
+ *  Stage 3: Controller Container (once Source Containers are built)
+ */
+export function ensureConstructionSites(room: Room, plan: RoomPlan): void {
+  const last = lastPlacedTick.get(room.name);
+  if (last !== undefined && Game.time - last < PLACE_INTERVAL_TICKS) {
+    return;
+  }
+  lastPlacedTick.set(room.name, Game.time);
+
+  const rcl = room.controller?.level ?? 0;
+  if (rcl < 2) return;
+
+  const maxExtensions = CONTROLLER_STRUCTURES[STRUCTURE_EXTENSION][rcl] ?? 0;
+  const extTargets = plan.extensions.slice(0, maxExtensions);
+
+  // Stage 1: Place Extensions up to RCL cap
+  let builtExtensions = 0;
+  for (const pos of extTargets) {
+    const built = room.lookForAt(LOOK_STRUCTURES, pos.x, pos.y).some((s) => s.structureType === STRUCTURE_EXTENSION);
+    if (built) {
+      builtExtensions++;
+      continue;
+    }
+    if (!hasStructureOrSite(room, pos.x, pos.y, STRUCTURE_EXTENSION)) {
+      room.createConstructionSite(pos.x, pos.y, STRUCTURE_EXTENSION);
+    }
+  }
+
+  // Wait until the first 5 Extensions are built before starting 5,000e Containers.
+  if (builtExtensions < Math.min(5, extTargets.length)) {
+    return;
+  }
+
+  // Stage 2: Source Containers
+  let builtSourceContainers = 0;
+  for (const sc of plan.sourceContainers) {
+    const built = room.lookForAt(LOOK_STRUCTURES, sc.x, sc.y).some((s) => s.structureType === STRUCTURE_CONTAINER);
+    if (built) {
+      builtSourceContainers++;
+      continue;
+    }
+    if (!hasStructureOrSite(room, sc.x, sc.y, STRUCTURE_CONTAINER)) {
+      room.createConstructionSite(sc.x, sc.y, STRUCTURE_CONTAINER);
+    }
+  }
+
+  if (builtSourceContainers < plan.sourceContainers.length) {
+    return;
+  }
+
+  // Stage 3: Controller Container
+  if (plan.controllerContainer) {
+    const cc = plan.controllerContainer;
+    if (!hasStructureOrSite(room, cc.x, cc.y, STRUCTURE_CONTAINER)) {
+      room.createConstructionSite(cc.x, cc.y, STRUCTURE_CONTAINER);
+    }
+  }
+}
+
+/** Draws subtle blueprint markers on `RoomVisual` for planned-but-unbuilt structures. */
+export function drawPlanBlueprints(room: Room, plan: RoomPlan): void {
+  const v = room.visual;
+  for (const ext of plan.extensions) {
+    v.circle(ext.x, ext.y, { radius: 0.25, fill: "transparent", stroke: "#eab308", opacity: 0.35, strokeWidth: 0.06 });
+  }
+  for (const sc of plan.sourceContainers) {
+    v.rect(sc.x - 0.3, sc.y - 0.35, 0.6, 0.7, {
+      fill: "transparent",
+      stroke: "#38bdf8",
+      opacity: 0.55,
+      strokeWidth: 0.07,
+    });
+  }
+  if (plan.controllerContainer) {
+    const cc = plan.controllerContainer;
+    v.rect(cc.x - 0.3, cc.y - 0.35, 0.6, 0.7, {
+      fill: "transparent",
+      stroke: "#a78bfa",
+      opacity: 0.55,
+      strokeWidth: 0.07,
+    });
+  }
+}

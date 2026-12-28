@@ -1,4 +1,4 @@
-import { bfs_distances, count_open_neighbors, ROOM_SIZE, UNREACHABLE } from "../wasm";
+import { bfs_distances, count_open_neighbors, distance_transform, ROOM_SIZE, UNREACHABLE } from "../wasm";
 
 export interface SourceSurvey {
   id: Id<Source>;
@@ -15,11 +15,16 @@ export interface SourceSurvey {
 export interface RoomSurvey {
   roomName: string;
   surveyedAt: number;
+  terrain: Uint8Array;
+  spawnPos?: { x: number; y: number };
+  controllerPos?: { x: number; y: number };
   sources: SourceSurvey[];
   /** Distance from primary spawn to every tile (row-major `y * 50 + x`, `255` = unreachable). */
   spawnDistGrid: Uint8Array;
   /** Distance from room controller to every tile (row-major `y * 50 + x`, `255` = unreachable). */
   controllerDistGrid: Uint8Array;
+  /** 2D Chebyshev distance transform (distance to nearest wall/border; `0` = wall/border). */
+  distanceTransform: Uint8Array;
 }
 
 /**
@@ -66,6 +71,8 @@ export function surveyRoom(room: Room): RoomSurvey {
     ? bfs_distances(terrain, new Uint8Array([controller.pos.x, controller.pos.y]))
     : new Uint8Array(ROOM_SIZE * ROOM_SIZE).fill(UNREACHABLE);
 
+  const dtGrid = distance_transform(terrain);
+
   const sources: SourceSurvey[] = room.find(FIND_SOURCES).map((source) => {
     const { x, y } = source.pos;
     return {
@@ -84,9 +91,13 @@ export function surveyRoom(room: Room): RoomSurvey {
   const survey: RoomSurvey = {
     roomName: room.name,
     surveyedAt: Game.time,
+    terrain,
+    spawnPos: primarySpawn ? { x: primarySpawn.pos.x, y: primarySpawn.pos.y } : undefined,
+    controllerPos: controller ? { x: controller.pos.x, y: controller.pos.y } : undefined,
     sources,
     spawnDistGrid,
     controllerDistGrid,
+    distanceTransform: dtGrid,
   };
 
   surveyCache.set(room.name, survey);
