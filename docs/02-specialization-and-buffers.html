@@ -1,0 +1,598 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>02 · Division of Labor, Container Buffers &amp; 2D Distance Transforms</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <a href="./index.html">← all notes</a>
+      <span class="meta">Note 02 · Milestone 2</span>
+    </header>
+
+    <main>
+      <div class="note-meta">
+        <span class="badge">Note 02</span>
+        <span class="tag">#dynamic-programming</span>
+        <span class="tag">#division-of-labor</span>
+        <span class="tag">#buffers</span>
+        <span class="tag">#logistics</span>
+      </div>
+      <h1>Division of Labor, Container Buffers &amp; Automated Room Planning</h1>
+      <p class="subtitle">
+        Live telemetry from <code>shard3 / E57S45</code> proved our Milestone 1 generalists spent
+        <strong>42–48% of their lives walking</strong> and captured only <strong>3.8 e/t</strong> out of a
+        20 e/t room. Reaching RCL 2 unlocks Extensions and Containers—letting us decouple extraction from transport
+        and place infrastructure automatically using 2D Dynamic Programming.
+      </p>
+
+      <div class="callout">
+        <strong>Follow the data:</strong> Open the <a href="./dashboard.html">Live Economy Dashboard</a> to watch the
+        before/after step-change in harvest rate and walking waste right at the Milestone 2 deploy marker.
+      </div>
+
+      <h2>1. Finding Open Clearings Automatically (2D Distance Transform)</h2>
+
+      <div class="framing">
+        <div class="framing-row">
+          <span class="framing-k">Current Goal</span>
+          <span>Automatically decide where to build our first 5–10 Extensions and 3 Containers in any room without hardcoding coordinates.</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k q">The Question</span>
+          <span>How does a program look at a messy 50×50 cave and instantly recognize <strong>where the largest open flat clearings are</strong>—and place Extensions so creeps can still walk cleanly between them?</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k why">Why It Matters</span>
+          <span>Jamming Extensions into narrow corridors blocks creep traffic and creates permanent bottlenecks. And placing Source Containers on the wrong side of a Source adds extra round-trip walking distance to every single hauler trip forever.</span>
+        </div>
+      </div>
+
+      <p>
+        To spot open clearings in a single glance, we compute a
+        <a href="https://en.wikipedia.org/wiki/Distance_transform" target="_blank" rel="noopener">2D Distance Transform</a>
+        using two-pass
+        <a href="https://en.wikipedia.org/wiki/Dynamic_programming" target="_blank" rel="noopener">Dynamic Programming</a>
+        in Rust/WASM (<code>crates/kernel/src/lib.rs</code>). Every wall and room edge gets value <code>0</code>;
+        every open tile gets its distance to the nearest wall.
+      </p>
+      <p>
+        That single number has a magical geometric meaning: a tile with value <strong><code>k = 6</code></strong> is
+        guaranteed to be the center of an unobstructed <strong><code>11×11</code></strong> buildable square
+        (<code>2k − 1</code>). Combining this clearing depth with our Milestone 1 BFS distance from Spawn lets
+        <code>src/room/planner.ts</code> place:
+      </p>
+      <ul>
+        <li><strong>Checkerboard Extensions</strong> (<code>(x + y) % 2 === parity</code>): every Extension is surrounded on all 4 orthogonal sides by open walking corridors, so creeps never get trapped.</li>
+        <li><strong>Source Containers:</strong> each Source's walkable neighbor with the shortest BFS walk to Spawn.</li>
+        <li><strong>Controller Container:</strong> a tile 2 steps from the Controller with plenty of open neighbors so multiple upgraders can drink from the same buffer simultaneously.</li>
+      </ul>
+
+      <div class="lab">
+        <div class="lab-header">
+          <span class="lab-title">Interactive Lab 1 · Live Rust/WASM 2D Distance Transform &amp; Auto-Plan on <code>E57S45</code></span>
+          <span id="wasm-status" class="badge">loading wasm…</span>
+        </div>
+
+        <div class="controls">
+          <button class="tool active" data-tool="wall">Paint Wall</button>
+          <button class="tool" data-tool="plain">Erase Plain</button>
+          <button class="tool" data-tool="spawn">Move Spawn</button>
+          <button class="tool" id="btn-reset-live">Reset E57S45</button>
+        </div>
+
+        <div class="grid-layout">
+          <canvas id="bfs-canvas" width="500" height="500"></canvas>
+          <div class="inspector">
+            <strong>Live DP + Planner</strong>
+            <div class="row"><span class="label">DT runtime</span><span id="stat-ms">—</span></div>
+            <div class="row"><span class="label">Hover (x, y)</span><span id="stat-xy">—</span></div>
+            <div class="row"><span class="label">Clearance (dt)</span><span id="stat-dt">—</span></div>
+            <div class="row"><span class="label">Max open sq</span><span id="stat-sq">—</span></div>
+            <hr style="border: 0; border-top: 1px solid var(--border); margin: 0.25rem 0;" />
+            <strong>Auto-Planned Sites</strong>
+            <div id="stat-plan"></div>
+            <p style="margin: 0.3rem 0 0; color: var(--muted); font-size: 0.74rem; font-family: var(--sans);">
+              Bright teal/yellow = deepest open clearings. Gold dots = 10 checkerboard Extensions. Cyan squares =
+              Source Containers. Violet square = Controller Container. Try painting walls near Spawn to watch the
+              planner reflow live!
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <details class="deep-dive">
+        <summary>CS Refresher: How two-pass O(N) Dynamic Programming computes the exact distance transform</summary>
+        <p>
+          A naive approach checks every tile against every wall: <code>2,500 × 2,500 = 6.25 million</code> checks.
+          Dynamic Programming solves all 2,500 tiles in just <strong>two linear sweeps</strong> (<code>O(N)</code>):
+        </p>
+        <ol>
+          <li><strong>Forward sweep (top-left → bottom-right):</strong> Each non-wall tile sets
+            <code>dt[x,y] = 1 + min(W, NW, N, NE)</code>.</li>
+          <li><strong>Backward sweep (bottom-right → top-left):</strong> Each non-wall tile refines
+            <code>dt[x,y] = min(dt[x,y], 1 + min(E, SE, S, SW))</code>.</li>
+        </ol>
+        <p>
+          Because Screeps has no built-in distance transform API, this is our first Rust/WASM kernel that genuinely
+          has no native C++ counterpart—and our Rust unit test verifies every single one of the 2,500 tiles against
+          the brute-force definition.
+        </p>
+      </details>
+
+      <h2>2. Adam Smith's Pin Factory: Decoupling Extraction, Transport &amp; Consumption</h2>
+
+      <div class="framing">
+        <div class="framing-row">
+          <span class="framing-k">Current Goal</span>
+          <span>Raise room harvest throughput from ~3.8 e/t toward the physical 20.0 e/t ceiling while slashing wasted walking ticks.</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k q">The Question</span>
+          <span>Why did 10 generalist workers only harvest 3.8 e/t—and how does splitting them into <strong>Miners, Haulers, and Consumers</strong> multiply output?</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k why">Why It Matters</span>
+          <span><code>WORK</code> parts are expensive (100 energy each). Every tick a generalist spends walking, its <code>WORK</code> parts sit idle. Conversely, every tick a generalist spends mining, its <code>MOVE</code> parts sit idle. Specialization stops paying for idle capital.</span>
+        </div>
+      </div>
+
+      <p>
+        In economics, this is the textbook
+        <a href="https://en.wikipedia.org/wiki/Division_of_labour" target="_blank" rel="noopener">division of labor</a>
+        combined with
+        <a href="https://en.wikipedia.org/wiki/Buffer_(disambiguation)" target="_blank" rel="noopener">decoupling buffers</a>
+        (the exact principle behind
+        <a href="https://en.wikipedia.org/wiki/Safety_stock" target="_blank" rel="noopener">inventory buffers</a>
+        in real factories):
+      </p>
+
+      <table class="clean">
+        <thead>
+          <tr>
+            <th>Role</th>
+            <th>RCL 2 Body (550e cap)</th>
+            <th>Economic Job</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Static Miner</strong></td>
+            <td><code>[5×WORK, 1×MOVE]</code> (550e)</td>
+            <td>Walks <em>once</em> onto a Source Container and mines <strong>10 e/t non-stop</strong>. Zero <code>CARRY</code> parts—energy falls directly into the buffer underneath.</td>
+          </tr>
+          <tr>
+            <td><strong>Hauler</strong></td>
+            <td><code>[5×CARRY, 5×MOVE]</code> (500e)</td>
+            <td>Pure freight truck: <strong>zero expensive <code>WORK</code> parts</strong>, moves 250 energy/trip at full speed (1 tile/tick loaded). Sized from round-trip distance: <code>ceil(20 · d / 50)</code> CARRY parts per source.</td>
+          </tr>
+          <tr>
+            <td><strong>Consumer Worker</strong></td>
+            <td><code>[3×WORK, 2×CARRY, 3×MOVE]</code> (550e)</td>
+            <td>Stands near the Controller Container or construction sites, withdrawing from local buffers instead of commuting across the map.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="lab">
+        <div class="lab-header">
+          <span class="lab-title">Interactive Lab 2 · Generalists (M1) vs. Static Miner + Haulers (M2)</span>
+          <span class="badge">Per 10 e/t Source at RCL 2 (550e)</span>
+        </div>
+
+        <div class="slider-grid">
+          <div class="slider-field">
+            <label><span>One-way distance to sink</span><span id="lbl-dist">25 tiles</span></label>
+            <input id="in-dist" type="range" min="5" max="45" value="25" />
+          </div>
+        </div>
+
+        <div class="metric-cards">
+          <div class="metric-card">
+            <div class="k">M1 Generalists (5×250e)</div>
+            <div class="v" id="out-m1-net">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">M2 Miner + Haulers</div>
+            <div class="v" id="out-m2-net">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">Hauler CARRY Needed</div>
+            <div class="v" id="out-carry">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">Net Energy Gain</div>
+            <div class="v" id="out-gain">—</div>
+          </div>
+        </div>
+      </div>
+
+      <h2>3. Three Supply-Chain Details That Prevent Real-World Crashes</h2>
+
+      <div class="framing">
+        <div class="framing-row">
+          <span class="framing-k">Current Goal</span>
+          <span>Keep a specialized supply chain running smoothly across 1,500-tick creep lifespans without downtime, decay, or deadlocks.</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k q">The Question</span>
+          <span>What new failure modes appear once roles depend on each other (unlike self-sufficient generalists)?</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k why">Why It Matters</span>
+          <span>Specialization creates interdependence: a 0-CARRY miner cannot refill Spawn if all haulers die, containers slowly rot away if unmaintained, and a slow 5-WORK miner takes ~100 ticks to walk to its post.</span>
+        </div>
+      </div>
+
+      <ul>
+        <li>
+          <strong><a href="https://en.wikipedia.org/wiki/Lead_time" target="_blank" rel="noopener">Replacement Lead Time</a> (Just-In-Time Pre-Spawning):</strong>
+          A <code>[5×WORK, 1×MOVE]</code> miner takes 18 ticks to spawn plus <code>5 × distance</code> ticks to walk to its
+          container (~118 ticks for Source 2!). Our spawner orders the replacement while the old miner still has
+          <code>leadTime</code> ticks left—achieving <strong>zero source downtime</strong>.
+        </li>
+        <li>
+          <strong>Capital Maintenance (Decay):</strong>
+          Containers lose 50 hits/tick (5,000 hits every 100 ticks). Adding a <code>repair</code> demand tier below 80%
+          HP prevents buffers from disintegrating while costing less than <code>0.5 e/t</code> in upkeep.
+        </li>
+        <li>
+          <strong>Deadlock-Proof Cold-Start Recovery:</strong>
+          If haulers ever hit <code>0</code> while specialized sources exist, the spawner bypasses its normal queue and
+          immediately builds an affordable emergency hauler with whatever energy is currently in Spawn—ensuring
+          energy sitting in containers can always restart the factory.
+        </li>
+      </ul>
+
+      <section class="backlinks">
+        <h2>Explore These Concepts Further</h2>
+        <div class="backlink-grid">
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Distance_transform" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Distance Transform ↗</div>
+            <div class="desc">Measuring distance from every pixel/tile to the nearest obstacle in linear time.</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Dynamic_programming" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Dynamic Programming ↗</div>
+            <div class="desc">Building global optimal answers out of overlapping neighbor subproblems.</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Division_of_labour" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Division of Labor ↗</div>
+            <div class="desc">Why specializing capital &amp; labor multiplies throughput over generalists.</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Lead_time" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Supply-Chain Lead Time ↗</div>
+            <div class="desc">Reordering replacements ahead of depletion to eliminate stockout downtime.</div>
+          </a>
+        </div>
+      </section>
+
+      <section class="backlinks">
+        <h2>Where This Lives in the Codebase</h2>
+        <div class="backlink-grid">
+          <div class="backlink-card">
+            <div class="title">Rust DP Kernel &amp; Planner</div>
+            <div class="desc"><code>crates/kernel/src/lib.rs</code> (<code>distance_transform</code>), <code>src/room/planner.ts</code>.</div>
+          </div>
+          <div class="backlink-card">
+            <div class="title">Specialized Economy</div>
+            <div class="desc"><code>src/economy/{buffers,miner,hauler,spawner,worker,demands}.ts</code>.</div>
+          </div>
+          <a class="backlink-card" href="./dashboard.html">
+            <div class="title">Live Telemetry Dashboard →</div>
+            <div class="desc">Watch Milestone 1 → Milestone 2 harvest rate and walking waste live on E57S45.</div>
+          </a>
+        </div>
+      </section>
+    </main>
+
+    <script type="module">
+      import initWasm, { bfs_distances, count_open_neighbors, distance_transform } from "../src/wasm/screeps_kernel.js";
+
+      const SIZE = 50;
+      const UNREACHABLE = 255;
+      const canvas = document.getElementById("bfs-canvas");
+      const ctx = canvas.getContext("2d");
+      const statusEl = document.getElementById("wasm-status");
+
+      let terrain = new Uint8Array(SIZE * SIZE);
+      let spawn = { x: 24, y: 33 };
+      let controller = { x: 41, y: 41 };
+      let sources = [
+        { x: 22, y: 19 },
+        { x: 3, y: 30 },
+      ];
+      let liveData = null;
+      let dtGrid = new Uint8Array(SIZE * SIZE);
+      let plan = { sourceContainers: [], controllerContainer: null, extensions: [] };
+      let activeTool = "wall";
+      let painting = false;
+      let wasmReady = false;
+
+      function loadLiveRoom(data) {
+        for (let i = 0; i < SIZE * SIZE; i++) terrain[i] = Number(data.terrain[i]);
+        spawn = { ...data.spawn };
+        controller = { ...data.controller };
+        sources = data.sources.map((s) => ({ ...s }));
+      }
+
+      function isBuildable(x, y) {
+        return x > 1 && y > 1 && x < SIZE - 2 && y < SIZE - 2 && (terrain[y * SIZE + x] & 1) === 0;
+      }
+
+      // Mirrors src/room/planner.ts so the browser shows the exact planned layout on E57S45.
+      function computePlan(spawnDist, ctrlDist, dt) {
+        const reserved = new Set([
+          spawn.y * SIZE + spawn.x,
+          controller.y * SIZE + controller.x,
+          ...sources.map((s) => s.y * SIZE + s.x),
+        ]);
+
+        const sourceContainers = [];
+        for (const src of sources) {
+          let best = null;
+          let bestScore = Infinity;
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              if (!dx && !dy) continue;
+              const nx = src.x + dx;
+              const ny = src.y + dy;
+              if (!isBuildable(nx, ny)) continue;
+              const idx = ny * SIZE + nx;
+              if (reserved.has(idx) || spawnDist[idx] >= UNREACHABLE) continue;
+              const score = spawnDist[idx] * 10 + ctrlDist[idx] * 0.1 + ((terrain[idx] & 2) ? 0.5 : 0);
+              if (score < bestScore) {
+                bestScore = score;
+                best = { x: nx, y: ny };
+              }
+            }
+          }
+          if (best) {
+            sourceContainers.push(best);
+            reserved.add(best.y * SIZE + best.x);
+          }
+        }
+
+        let controllerContainer = null;
+        let bestCc = Infinity;
+        for (let dy = -3; dy <= 3; dy++) {
+          for (let dx = -3; dx <= 3; dx++) {
+            const range = Math.max(Math.abs(dx), Math.abs(dy));
+            if (range < 2 || range > 3) continue;
+            const nx = controller.x + dx;
+            const ny = controller.y + dy;
+            if (!isBuildable(nx, ny)) continue;
+            const idx = ny * SIZE + nx;
+            if (reserved.has(idx) || spawnDist[idx] >= UNREACHABLE) continue;
+            const openN = count_open_neighbors(terrain, nx, ny);
+            const score = spawnDist[idx] + (range === 2 ? 0 : 4) - openN * 0.6;
+            if (score < bestCc) {
+              bestCc = score;
+              controllerContainer = { x: nx, y: ny };
+            }
+          }
+        }
+        if (controllerContainer) reserved.add(controllerContainer.y * SIZE + controllerContainer.x);
+
+        const parity = (spawn.x + spawn.y) % 2;
+        const cands = [];
+        for (let y = 2; y < SIZE - 2; y++) {
+          for (let x = 2; x < SIZE - 2; x++) {
+            if ((x + y) % 2 !== parity || !isBuildable(x, y)) continue;
+            const idx = y * SIZE + x;
+            if (reserved.has(idx)) continue;
+            const dSp = spawnDist[idx];
+            if (dSp < 2 || dSp > 14 || dSp >= UNREACHABLE) continue;
+            if (sources.some((s) => Math.max(Math.abs(x - s.x), Math.abs(y - s.y)) <= 2)) continue;
+            if (Math.max(Math.abs(x - controller.x), Math.abs(y - controller.y)) <= 2) continue;
+            const score = dSp * 2 - Math.min(dt[idx], 6) * 0.75 + ((terrain[idx] & 2) ? 3 : 0);
+            cands.push({ x, y, score });
+          }
+        }
+        cands.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+        return { sourceContainers, controllerContainer, extensions: cands.slice(0, 10) };
+      }
+
+      function recompute() {
+        if (!wasmReady) return;
+        const t0 = performance.now();
+        dtGrid = distance_transform(terrain);
+        const dtElapsed = performance.now() - t0;
+        const spDist = bfs_distances(terrain, new Uint8Array([spawn.x, spawn.y]));
+        const ctDist = bfs_distances(terrain, new Uint8Array([controller.x, controller.y]));
+        plan = computePlan(spDist, ctDist, dtGrid);
+
+        document.getElementById("stat-ms").textContent = `${(dtElapsed * 1000).toFixed(0)} µs`;
+        const planEl = document.getElementById("stat-plan");
+        planEl.innerHTML = `
+          <div class="row"><span class="label">Extensions</span><span>${plan.extensions.length} (checkerboard)</span></div>
+          <div class="row"><span class="label">Src Containers</span><span>${plan.sourceContainers.map((c) => `(${c.x},${c.y})`).join(" ")}</span></div>
+          <div class="row"><span class="label">Ctrl Container</span><span>${plan.controllerContainer ? `(${plan.controllerContainer.x},${plan.controllerContainer.y})` : "—"}</span></div>
+        `;
+        renderCanvas();
+      }
+
+      function renderCanvas() {
+        const cell = canvas.width / SIZE;
+        let maxDt = 1;
+        for (let i = 0; i < dtGrid.length; i++) if (dtGrid[i] > maxDt) maxDt = dtGrid[i];
+
+        for (let y = 0; y < SIZE; y++) {
+          for (let x = 0; x < SIZE; x++) {
+            const idx = y * SIZE + x;
+            const v = dtGrid[idx];
+            if ((terrain[idx] & 1) !== 0) {
+              ctx.fillStyle = "#1e293b";
+            } else if (v === 0) {
+              ctx.fillStyle = "#334155";
+            } else {
+              const t = Math.min(1, v / maxDt);
+              const hue = 210 - t * 155;
+              const light = 28 + t * 50;
+              ctx.fillStyle = `hsl(${hue}, 62%, ${light}%)`;
+            }
+            ctx.fillRect(x * cell, y * cell, cell, cell);
+          }
+        }
+
+        // Planned Extensions (gold circles)
+        for (const ext of plan.extensions) {
+          ctx.fillStyle = "#facc15";
+          ctx.strokeStyle = "#78350f";
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc((ext.x + 0.5) * cell, (ext.y + 0.5) * cell, cell * 0.34, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+
+        // Source Containers (cyan squares)
+        for (const sc of plan.sourceContainers) {
+          ctx.fillStyle = "#38bdf8";
+          ctx.strokeStyle = "#0c4a6e";
+          ctx.lineWidth = 1.5;
+          ctx.fillRect(sc.x * cell + 1.5, sc.y * cell + 1.5, cell - 3, cell - 3);
+          ctx.strokeRect(sc.x * cell + 1.5, sc.y * cell + 1.5, cell - 3, cell - 3);
+        }
+
+        // Controller Container (violet square)
+        if (plan.controllerContainer) {
+          const cc = plan.controllerContainer;
+          ctx.fillStyle = "#c084fc";
+          ctx.strokeStyle = "#4c1d95";
+          ctx.lineWidth = 1.5;
+          ctx.fillRect(cc.x * cell + 1.5, cc.y * cell + 1.5, cell - 3, cell - 3);
+          ctx.strokeRect(cc.x * cell + 1.5, cc.y * cell + 1.5, cell - 3, cell - 3);
+        }
+
+        // Spawn, Controller, Sources
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = "#0f172a";
+        ctx.lineWidth = 2;
+        ctx.fillRect(spawn.x * cell + 1, spawn.y * cell + 1, cell - 2, cell - 2);
+        ctx.strokeRect(spawn.x * cell + 1, spawn.y * cell + 1, cell - 2, cell - 2);
+
+        ctx.fillStyle = "#7c3aed";
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc((controller.x + 0.5) * cell, (controller.y + 0.5) * cell, cell * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        for (const s of sources) {
+          const cx = (s.x + 0.5) * cell;
+          const cy = (s.y + 0.5) * cell;
+          const r = cell * 0.45;
+          ctx.fillStyle = "#fde047";
+          ctx.strokeStyle = "#78350f";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy - r);
+          ctx.lineTo(cx + r, cy);
+          ctx.lineTo(cx, cy + r);
+          ctx.lineTo(cx - r, cy);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      function tileFromEvent(e) {
+        const rect = canvas.getBoundingClientRect();
+        return {
+          x: Math.max(0, Math.min(SIZE - 1, Math.floor(((e.clientX - rect.left) / rect.width) * SIZE))),
+          y: Math.max(0, Math.min(SIZE - 1, Math.floor(((e.clientY - rect.top) / rect.height) * SIZE))),
+        };
+      }
+
+      function applyTool(x, y) {
+        const idx = y * SIZE + x;
+        if (activeTool === "wall") terrain[idx] = 1;
+        else if (activeTool === "plain") terrain[idx] = 0;
+        else if (activeTool === "spawn") {
+          terrain[idx] = 0;
+          spawn = { x, y };
+        }
+        recompute();
+      }
+
+      function updateHover(x, y) {
+        const v = dtGrid[y * SIZE + x];
+        document.getElementById("stat-xy").textContent = `(${x}, ${y})`;
+        document.getElementById("stat-dt").textContent = v === 0 ? "0 (wall/edge)" : String(v);
+        document.getElementById("stat-sq").textContent = v === 0 ? "—" : `${2 * v - 1}×${2 * v - 1}`;
+      }
+
+      canvas.addEventListener("pointerdown", (e) => {
+        painting = true;
+        canvas.setPointerCapture(e.pointerId);
+        const { x, y } = tileFromEvent(e);
+        applyTool(x, y);
+        updateHover(x, y);
+      });
+      canvas.addEventListener("pointermove", (e) => {
+        const { x, y } = tileFromEvent(e);
+        if (painting) applyTool(x, y);
+        updateHover(x, y);
+      });
+      canvas.addEventListener("pointerup", () => {
+        painting = false;
+      });
+
+      document.querySelectorAll("button.tool[data-tool]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("button.tool[data-tool]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          activeTool = btn.dataset.tool;
+        });
+      });
+
+      document.getElementById("btn-reset-live").addEventListener("click", () => {
+        if (liveData) loadLiveRoom(liveData);
+        recompute();
+      });
+
+      try {
+        const [res] = await Promise.all([fetch("./data/e57s45.json"), initWasm()]);
+        if (res.ok) {
+          liveData = await res.json();
+          loadLiveRoom(liveData);
+        }
+        wasmReady = true;
+        statusEl.textContent = "screeps_kernel.wasm live";
+        recompute();
+      } catch (err) {
+        statusEl.className = "status-err";
+        statusEl.textContent = `WASM failed (serve via "mise run docs"): ${err.message}`;
+      }
+
+      // --- Lab 2: Generalist vs. Specialist Comparison ---
+      const inDist = document.getElementById("in-dist");
+      function updateComparison() {
+        const d = Number(inDist.value);
+        document.getElementById("lbl-dist").textContent = `${d} tiles`;
+
+        // M1: 5 generalists of [W, C, M, M] (250e each) working one 10 e/t source
+        const cycle = 25 + 2 * d + 50;
+        const m1Gross = Math.min(10, (5 * 50) / cycle);
+        const m1Upkeep = (5 * 250) / 1500;
+        const m1Net = Math.max(0, m1Gross - m1Upkeep);
+
+        // M2: 1 static miner (550e, 10 e/t) + hauler CARRY parts sized for distance d (100e per CARRY+MOVE) + container upkeep (0.5 e/t)
+        const carryNeeded = Math.ceil((10 * 2 * d * 1.15) / 50);
+        const haulerCost = carryNeeded * 100;
+        const m2Upkeep = (550 + haulerCost) / 1500 + 0.5;
+        const m2Net = Math.max(0, 10 - m2Upkeep);
+
+        document.getElementById("out-m1-net").textContent = `${m1Net.toFixed(1)} e/t net`;
+        document.getElementById("out-m2-net").textContent = `${m2Net.toFixed(1)} e/t net`;
+        document.getElementById("out-carry").textContent = `${carryNeeded} CARRY (${haulerCost}e)`;
+        document.getElementById("out-gain").textContent = `+${(((m2Net - m1Net) / Math.max(0.1, m1Net)) * 100).toFixed(0)}%`;
+      }
+      inDist.addEventListener("input", updateComparison);
+      updateComparison();
+    </script>
+  </body>
+</html>
