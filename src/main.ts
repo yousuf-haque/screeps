@@ -8,6 +8,7 @@ import { initWasm } from "./wasm";
 let booted = false;
 
 function cleanupDeadCreeps(): void {
+  if (!Memory.creeps) return;
   for (const name of Object.keys(Memory.creeps)) {
     if (!Game.creeps[name]) {
       delete Memory.creeps[name];
