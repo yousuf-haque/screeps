@@ -246,24 +246,130 @@
         </li>
       </ul>
 
+      <h2>4. Live Postmortem: Control-Theory Chattering &amp; the Thundering Herd</h2>
+
+      <div class="framing">
+        <div class="framing-row">
+          <span class="framing-k">Current Goal</span>
+          <span>Keep all 3 containers healthy while keeping our 4 upgraders parked at the Controller draining <code>16 e/t</code>.</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k q">The Question</span>
+          <span>After running Milestone 2 overnight on <code>E57S45</code>, our miners hit a rock-solid <strong>20.0 e/t</strong>—yet <strong>7,238 energy was rotting on the floor</strong>, all 3 containers sat at <strong>exactly 80% HP</strong>, and <code>work %</code> crashed from 49% to 11% every few hundred ticks. <strong>Why?</strong></span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k why">Why It Matters</span>
+          <span>Even a tiny 1-line naive threshold (<code>hits &lt; 0.8 * hitsMax</code>) can sabotage an entire supply chain when combined with physical travel delay and multiple independent agents—a classic failure mode from both <strong>control theory</strong> and <strong>distributed systems</strong>.</span>
+        </div>
+      </div>
+
+      <p>
+        We accidentally built a classic
+        <a href="https://en.wikipedia.org/wiki/Bang%E2%80%93bang_control" target="_blank" rel="noopener">bang-bang (on/off) controller</a>
+        with <strong>no deadband</strong> and <strong>no concurrency lock</strong>:
+      </p>
+      <ol>
+        <li>
+          <strong>Chattering around a single threshold:</strong> Screeps containers decay by 5,000 hits every 100 ticks
+          (50 hits/tick). The instant Source 2's container at <code>(4,29)</code> dipped from <code>80.0% → 79.9%</code>,
+          repair turned <strong>ON</strong>. A worker walked 37 tiles across the room, fired <em>one tick</em> of repair
+          (+400 hits → <code>80.1%</code>), immediately turned repair <strong>OFF</strong>, and walked 37 tiles back—only
+          for decay to trip <code>79.9%</code> again 100 ticks later!
+        </li>
+        <li>
+          <strong>The <a href="https://en.wikipedia.org/wiki/Thundering_herd_problem" target="_blank" rel="noopener">Thundering Herd Problem</a>:</strong>
+          Because our Demand Ledger had no single-worker lock, <strong>all 4 upgraders</strong> saw <code>79.9%</code>
+          on the exact same tick and stampeded 74 tiles round-trip together for a 1-tick job—leaving the Controller
+          Container pegged at <code>2000/2000</code> and backing up 7,238 energy onto the floor.
+        </li>
+      </ol>
+
+      <p>
+        Control engineers solved chattering a century ago in household thermostats using
+        <a href="https://en.wikipedia.org/wiki/Hysteresis" target="_blank" rel="noopener">hysteresis</a>
+        (in electronics, a
+        <a href="https://en.wikipedia.org/wiki/Schmitt_trigger" target="_blank" rel="noopener">Schmitt trigger</a>):
+        <strong>separate the turn-ON threshold from the turn-OFF threshold</strong>. A thermostat doesn't turn the
+        heater on at 69.9°F and off at 70.0°F—it turns ON at 68°F and stays ON until 72°F. We apply a three-layer fix:
+      </p>
+      <ul>
+        <li><strong>Layer 1 — Schmitt-Trigger Hysteresis (<code>50% → 95%</code>):</strong> Don't start repairing until a container drops below <code>50%</code> HP; once started, keep repairing until <code>95%</code> HP. Because decaying from 95% → 50% takes <strong>2,250 ticks (~2 hours)</strong>, switching frequency drops by <strong>&gt;20×</strong>.</li>
+        <li><strong>Layer 2 — Single-Worker Lock:</strong> At most <em>one</em> creep can hold <code>repairTargetId</code> at a time—breaking the thundering herd so the other 3 upgraders stay glued to the Controller.</li>
+        <li><strong>Layer 3 — Eliminate Transport Lag (RCL 3 Tower):</strong> Once our auto-planned RCL 3 <strong>Tower</strong> is built, it repairs containers remotely using the same <code>50% → 95%</code> Schmitt trigger—reducing worker commute time for maintenance to <strong>literally 0 ticks</strong>.</li>
+      </ul>
+
+      <div class="lab">
+        <div class="lab-header">
+          <span class="lab-title">Interactive Lab 3 · Bang-Bang Chattering vs. Schmitt-Trigger Hysteresis</span>
+          <span class="badge">Simulated 3,000 ticks on E57S45</span>
+        </div>
+
+        <div class="controls">
+          <button class="tool active" data-ctrl-mode="naive">Buggy: 80% Threshold (4 Workers)</button>
+          <button class="tool" data-ctrl-mode="schmitt">Fix 1: Schmitt 50%→95% (4 Workers)</button>
+          <button class="tool" data-ctrl-mode="locked">Fix 2: Schmitt + Single-Worker Lock</button>
+          <button class="tool" data-ctrl-mode="tower">Fix 3: Schmitt + Remote RCL 3 Tower</button>
+        </div>
+
+        <div class="slider-grid">
+          <div class="slider-field">
+            <label><span>One-way commute to container</span><span id="lbl-chatter-dist">37 tiles</span></label>
+            <input id="in-chatter-dist" type="range" min="5" max="42" value="37" />
+          </div>
+          <div class="slider-field">
+            <label><span>Upgraders in room</span><span id="lbl-chatter-workers">4 workers</span></label>
+            <input id="in-chatter-workers" type="range" min="1" max="6" value="4" />
+          </div>
+        </div>
+
+        <div id="chart-chatter" class="chart-wrap"></div>
+
+        <div class="metric-cards" style="margin-top: 0.9rem;">
+          <div class="metric-card">
+            <div class="k">Repair Trips (3,000t)</div>
+            <div class="v" id="out-trips">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">Wasted Commute Ticks</div>
+            <div class="v" id="out-waste">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">Upgrader Uptime</div>
+            <div class="v" id="out-uptime">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">Behavior</div>
+            <div class="v" id="out-behavior" style="font-size: 0.95rem;">—</div>
+          </div>
+        </div>
+      </div>
+
       <section class="backlinks">
         <h2>Explore These Concepts Further</h2>
         <div class="backlink-grid">
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Schmitt_trigger" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Schmitt Trigger &amp; Hysteresis ↗</div>
+            <div class="desc">Why dual ON/OFF thresholds create a deadband that eliminates switching chatter.</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Bang%E2%80%93bang_control" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Bang-Bang Control ↗</div>
+            <div class="desc">On/off feedback controllers and why physical lag turns single thresholds into oscillations.</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Thundering_herd_problem" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Thundering Herd Problem ↗</div>
+            <div class="desc">Why many agents waking up on one shared trigger overwhelm the system (and how locks fix it).</div>
+          </a>
+          <a class="backlink-card" href="https://www.youtube.com/playlist?list=PLUMWjy5jgLKSCrWvTWfNlXkgWuJSN85kj" target="_blank" rel="noopener">
+            <div class="title">Brian Douglas: Control Systems Lectures ↗</div>
+            <div class="desc">Intuitive, engineer-friendly video series on feedback loops, lag, and control stability.</div>
+          </a>
+          <a class="backlink-card" href="https://www.youtube.com/playlist?list=PLMrJAkhIeNNR20Mz-VpzgfQs5zrYi085m" target="_blank" rel="noopener">
+            <div class="title">Steve Brunton: Control Bootcamp ↗</div>
+            <div class="desc">Rigorous visual playlist bridging classical control theory and modern dynamical systems.</div>
+          </a>
           <a class="backlink-card" href="https://en.wikipedia.org/wiki/Distance_transform" target="_blank" rel="noopener">
-            <div class="title">Wikipedia: Distance Transform ↗</div>
-            <div class="desc">Measuring distance from every pixel/tile to the nearest obstacle in linear time.</div>
-          </a>
-          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Dynamic_programming" target="_blank" rel="noopener">
-            <div class="title">Wikipedia: Dynamic Programming ↗</div>
-            <div class="desc">Building global optimal answers out of overlapping neighbor subproblems.</div>
-          </a>
-          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Division_of_labour" target="_blank" rel="noopener">
-            <div class="title">Wikipedia: Division of Labor ↗</div>
-            <div class="desc">Why specializing capital &amp; labor multiplies throughput over generalists.</div>
-          </a>
-          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Lead_time" target="_blank" rel="noopener">
-            <div class="title">Wikipedia: Supply-Chain Lead Time ↗</div>
-            <div class="desc">Reordering replacements ahead of depletion to eliminate stockout downtime.</div>
+            <div class="title">Wikipedia: Distance Transform &amp; DP ↗</div>
+            <div class="desc">Measuring open clearings across a 2D grid in linear time.</div>
           </a>
         </div>
       </section>
@@ -276,12 +382,12 @@
             <div class="desc"><code>crates/kernel/src/lib.rs</code> (<code>distance_transform</code>), <code>src/room/planner.ts</code>.</div>
           </div>
           <div class="backlink-card">
-            <div class="title">Specialized Economy</div>
-            <div class="desc"><code>src/economy/{buffers,miner,hauler,spawner,worker,demands}.ts</code>.</div>
+            <div class="title">Hysteresis, Lock &amp; RCL 3 Tower</div>
+            <div class="desc"><code>src/economy/demands.ts</code> (<code>needsContainerRepair</code>), <code>src/economy/worker.ts</code>, <code>src/economy/tower.ts</code>.</div>
           </div>
           <a class="backlink-card" href="./dashboard.html">
             <div class="title">Live Telemetry Dashboard →</div>
-            <div class="desc">Watch Milestone 1 → Milestone 2 harvest rate and walking waste live on E57S45.</div>
+            <div class="desc">Watch Milestone 1 → Milestone 2 → Hysteresis Fix live on <code>E57S45</code>.</div>
           </a>
         </div>
       </section>
@@ -593,6 +699,143 @@
       }
       inDist.addEventListener("input", updateComparison);
       updateComparison();
+
+      // --- Lab 3: Bang-Bang Chattering vs. Schmitt-Trigger Hysteresis Simulator ---
+      let ctrlMode = "naive";
+      const inChatterDist = document.getElementById("in-chatter-dist");
+      const inChatterWorkers = document.getElementById("in-chatter-workers");
+
+      function runChatterSim() {
+        const dist = Number(inChatterDist.value);
+        const workers = Number(inChatterWorkers.value);
+        document.getElementById("lbl-chatter-dist").textContent = `${dist} tiles`;
+        document.getElementById("lbl-chatter-workers").textContent = `${workers} worker${workers === 1 ? "" : "s"}`;
+
+        const HORIZON = 3000;
+        const MAX_HP = 250_000;
+        const DECAY_EVERY = 100;
+        const DECAY_AMOUNT = 5_000;
+        const WORKER_REPAIR_PER_TICK = 400; // 4 WORK * 100 hits/tick
+        const TOWER_REPAIR_PER_TICK = 500; // mid-range tower repair
+
+        const startPct = ctrlMode === "naive" ? 0.8 : 0.5;
+        const stopPct = ctrlMode === "naive" ? 0.8 : 0.95;
+        const responders = ctrlMode === "tower" ? 0 : ctrlMode === "locked" ? 1 : workers;
+
+        let hp = MAX_HP * 0.82;
+        let repairing = false;
+        let transitRemaining = 0; // remaining one-way walk before repair begins
+        let trips = 0;
+        let wastedWorkerTicks = 0;
+        const hpSeries = [];
+
+        for (let t = 0; t < HORIZON; t++) {
+          if (t > 0 && t % DECAY_EVERY === 0) {
+            hp = Math.max(0, hp - DECAY_AMOUNT);
+          }
+
+          const ratio = hp / MAX_HP;
+          if (!repairing && ratio < startPct) {
+            repairing = true;
+            if (ctrlMode !== "tower") {
+              trips += responders;
+              transitRemaining = dist;
+            }
+          }
+
+          if (repairing) {
+            if (ctrlMode === "tower") {
+              hp = Math.min(MAX_HP, hp + TOWER_REPAIR_PER_TICK);
+              if (hp / MAX_HP >= stopPct) repairing = false;
+            } else if (transitRemaining > 0) {
+              transitRemaining--;
+              wastedWorkerTicks += responders;
+            } else {
+              hp = Math.min(MAX_HP, hp + WORKER_REPAIR_PER_TICK * responders);
+              if (hp / MAX_HP >= stopPct) {
+                repairing = false;
+                // Account for the return commute back to the Controller!
+                wastedWorkerTicks += responders * dist;
+              }
+            }
+          }
+
+          if (t % 10 === 0) {
+            hpSeries.push([t, (hp / MAX_HP) * 100]);
+          }
+        }
+
+        const totalWorkerTicks = HORIZON * workers;
+        const uptime = Math.max(0, ((totalWorkerTicks - wastedWorkerTicks) / totalWorkerTicks) * 100);
+
+        document.getElementById("out-trips").textContent = String(trips);
+        document.getElementById("out-waste").textContent = `${wastedWorkerTicks.toLocaleString()} t`;
+        document.getElementById("out-uptime").textContent = `${uptime.toFixed(1)}%`;
+        const labels = {
+          naive: "Chattering!",
+          schmitt: "Wide deadband",
+          locked: "Single lock",
+          tower: "Zero commute",
+        };
+        document.getElementById("out-behavior").textContent = labels[ctrlMode];
+
+        // Render SVG HP curve + threshold lines
+        const W = 720;
+        const H = 200;
+        const padL = 44;
+        const padR = 16;
+        const padT = 16;
+        const padB = 26;
+        const plotW = W - padL - padR;
+        const plotH = H - padT - padB;
+        const xOf = (t) => padL + (t / HORIZON) * plotW;
+        const yOf = (pct) => padT + plotH - (pct / 100) * plotH;
+
+        const grid = [0, 25, 50, 75, 100]
+          .map(
+            (v) => `
+              <line x1="${padL}" y1="${yOf(v)}" x2="${W - padR}" y2="${yOf(v)}" stroke="#e5e2da" stroke-width="1" />
+              <text x="${padL - 6}" y="${yOf(v) + 4}" text-anchor="end" font-size="10" fill="#65605a" font-family="ui-monospace, monospace">${v}%</text>
+            `,
+          )
+          .join("");
+
+        const bandRect =
+          ctrlMode === "naive"
+            ? `<line x1="${padL}" y1="${yOf(80)}" x2="${W - padR}" y2="${yOf(80)}" stroke="#be123c" stroke-dasharray="5 3" stroke-width="1.4" />
+               <text x="${W - padR - 4}" y="${yOf(80) - 5}" text-anchor="end" font-size="10" fill="#be123c" font-family="ui-monospace, monospace">single 80% threshold</text>`
+            : `<rect x="${padL}" y="${yOf(95)}" width="${plotW}" height="${yOf(50) - yOf(95)}" fill="#0f766e" opacity="0.08" />
+               <line x1="${padL}" y1="${yOf(95)}" x2="${W - padR}" y2="${yOf(95)}" stroke="#0f766e" stroke-dasharray="5 3" stroke-width="1.2" />
+               <line x1="${padL}" y1="${yOf(50)}" x2="${W - padR}" y2="${yOf(50)}" stroke="#d97706" stroke-dasharray="5 3" stroke-width="1.2" />
+               <text x="${W - padR - 4}" y="${yOf(95) - 4}" text-anchor="end" font-size="9.5" fill="#0f766e" font-family="ui-monospace, monospace">stop 95%</text>
+               <text x="${W - padR - 4}" y="${yOf(50) + 11}" text-anchor="end" font-size="9.5" fill="#d97706" font-family="ui-monospace, monospace">start 50% (deadband)</text>`;
+
+        const dPath = hpSeries
+          .map(([t, pct], i) => `${i === 0 ? "M" : "L"}${xOf(t).toFixed(1)},${yOf(pct).toFixed(1)}`)
+          .join(" ");
+
+        const color = ctrlMode === "naive" ? "#be123c" : "#0f766e";
+        const xAxis = `
+          <text x="${padL}" y="${H - 6}" font-size="10" fill="#65605a" font-family="ui-monospace, monospace">t=0</text>
+          <text x="${padL + plotW / 2}" y="${H - 6}" text-anchor="middle" font-size="10" fill="#65605a" font-family="ui-monospace, monospace">Container HP % over 3,000 ticks (~2.7 hours)</text>
+          <text x="${W - padR}" y="${H - 6}" text-anchor="end" font-size="10" fill="#65605a" font-family="ui-monospace, monospace">t=3000</text>
+        `;
+
+        document.getElementById("chart-chatter").innerHTML =
+          `<svg viewBox="0 0 ${W} ${H}">${grid}${bandRect}<path d="${dPath}" fill="none" stroke="${color}" stroke-width="2.2" />${xAxis}</svg>`;
+      }
+
+      document.querySelectorAll("button.tool[data-ctrl-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("button.tool[data-ctrl-mode]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          ctrlMode = btn.dataset.ctrlMode;
+          runChatterSim();
+        });
+      });
+      inChatterDist.addEventListener("input", runChatterSim);
+      inChatterWorkers.addEventListener("input", runChatterSim);
+      runChatterSim();
     </script>
   </body>
 </html>
