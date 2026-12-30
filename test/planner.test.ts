@@ -72,5 +72,12 @@ describe("Automated RCL 2-3 room planner on live shard3/E57S45 terrain", () => {
       expect(occupied.has(key)).toBe(false);
       occupied.add(key);
     }
+
+    // RCL 3 Tower placed near Spawn on the same walkable checkerboard without overlap
+    expect(plan.tower).toBeDefined();
+    const t = plan.tower!;
+    expect((t.x + t.y) % 2).toBe(parity);
+    expect(terrain[t.y * ROOM_SIZE + t.x] & 1).toBe(0);
+    expect(occupied.has(`${t.x},${t.y}`)).toBe(false);
   });
 });

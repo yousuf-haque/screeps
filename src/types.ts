@@ -13,5 +13,6 @@ declare global {
     state?: WorkerState | HaulerState;
     sourceId?: Id<Source>;
     containerPos?: { x: number; y: number };
+    repairTargetId?: Id<StructureContainer>;
   }
 }

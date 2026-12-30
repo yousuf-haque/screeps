@@ -93,7 +93,17 @@ function runDeliver(
     if (target) return transferOrMove(creep, target);
   }
 
-  // 2. Controller Container buffer
+  // 2. Towers below 75% energy (keeps defense & remote container upkeep funded)
+  const towers = room.find(FIND_MY_STRUCTURES, {
+    filter: (s): s is StructureTower =>
+      s.structureType === STRUCTURE_TOWER && s.store.getFreeCapacity(RESOURCE_ENERGY) >= 250,
+  });
+  if (towers.length > 0) {
+    const target = creep.pos.findClosestByRange(towers);
+    if (target) return transferOrMove(creep, target);
+  }
+
+  // 3. Controller Container buffer
   const cc = buffers.controllerContainer;
   if (cc && cc.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
     return transferOrMove(creep, cc);

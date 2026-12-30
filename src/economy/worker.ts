@@ -1,7 +1,7 @@
 import type { RoomSurvey, SourceSurvey } from "../room/survey";
 import type { CreepActivityReport } from "../types";
 import type { RoomBuffers } from "./buffers";
-import { findBestDemand } from "./demands";
+import { findBestDemand, needsContainerRepair } from "./demands";
 
 /**
  * Picks the least-congested source relative to its physical `openSlots` capacity.
@@ -34,11 +34,26 @@ export function runWorkers(
   buffers: RoomBuffers,
   workers: Creep[],
   haulerCount: number,
+  hasTowerMaintenance = false,
 ): CreepActivityReport[] {
   const assignments = new Map<Id<Source>, number>();
+  let activeRepairOwner: string | undefined;
+
   for (const creep of workers) {
     if (creep.memory.sourceId) {
       assignments.set(creep.memory.sourceId, (assignments.get(creep.memory.sourceId) ?? 0) + 1);
+    }
+    // Validate existing single-worker repair lock (release once >= 95% HP or Tower takes over).
+    if (creep.memory.repairTargetId) {
+      const target = Game.getObjectById(creep.memory.repairTargetId);
+      if (hasTowerMaintenance || !target || !needsContainerRepair(target.hits, target.hitsMax, true)) {
+        delete creep.memory.repairTargetId;
+      } else if (!activeRepairOwner) {
+        activeRepairOwner = creep.name;
+      } else {
+        // Prevent thundering herd: never allow two workers to hold repair locks simultaneously.
+        delete creep.memory.repairTargetId;
+      }
     }
   }
 
@@ -65,7 +80,12 @@ export function runWorkers(
     if (creep.memory.state === "harvest") {
       reports.push(runAcquireEnergy(room, buffers, creep));
     } else {
-      reports.push(runWorkState(room, buffers, creep, haulerCount));
+      const canRepair = !hasTowerMaintenance && (!activeRepairOwner || activeRepairOwner === creep.name);
+      const result = runWorkState(room, buffers, creep, haulerCount, canRepair);
+      if (creep.memory.repairTargetId && !activeRepairOwner) {
+        activeRepairOwner = creep.name;
+      }
+      reports.push(result);
     }
   }
 
@@ -137,9 +157,12 @@ function runWorkState(
   buffers: RoomBuffers,
   creep: Creep,
   haulerCount: number,
+  canRepair: boolean,
 ): CreepActivityReport {
   const demand = findBestDemand(room, creep, buffers.allContainers, {
     includeRefill: haulerCount === 0,
+    includeRepair: canRepair,
+    lockedRepairId: creep.memory.repairTargetId,
   });
   if (!demand) {
     return { activity: "idle", energyHarvested: 0 };
@@ -149,6 +172,7 @@ function runWorkState(
   if (demand.kind === "refill") {
     res = creep.transfer(demand.target, RESOURCE_ENERGY);
   } else if (demand.kind === "repair") {
+    creep.memory.repairTargetId = demand.target.id;
     res = creep.repair(demand.target);
   } else if (demand.kind === "build") {
     res = creep.build(demand.target);

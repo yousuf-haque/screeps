@@ -13,6 +13,8 @@ export interface SourceContainerPlan extends GridPoint {
 export interface RoomPlan {
   sourceContainers: SourceContainerPlan[];
   controllerContainer?: GridPoint;
+  /** Central RCL 3 Tower near Spawn (defense + zero-commute container maintenance). */
+  tower?: GridPoint;
   /** Up to 10 checkerboard extension slots for RCL 2-3, sorted nearest/most open first. */
   extensions: GridPoint[];
 }
@@ -159,10 +161,33 @@ export function computeRoomPlan(input: RoomPlanInput): RoomPlan {
     candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
     for (const c of candidates.slice(0, PLAN_MAX_EXTENSIONS)) {
       extensions.push({ x: c.x, y: c.y });
+      reserved.add(keyOf(c.x, c.y));
     }
   }
 
-  return { sourceContainers, controllerContainer, extensions };
+  // 4. RCL 3 Tower: close to Spawn for fast hauler refills, in open terrain, on the same checkerboard
+  let tower: GridPoint | undefined;
+  if (spawnPos) {
+    const parity = (spawnPos.x + spawnPos.y) % 2;
+    let bestScore = Infinity;
+    for (let y = 2; y < ROOM_SIZE - 2; y++) {
+      for (let x = 2; x < ROOM_SIZE - 2; x++) {
+        if ((x + y) % 2 !== parity || !isBuildable(terrain, x, y)) continue;
+        const idx = keyOf(x, y);
+        if (reserved.has(idx)) continue;
+        const dSpawn = spawnDistGrid[idx];
+        if (dSpawn < 2 || dSpawn > 8 || dSpawn >= UNREACHABLE) continue;
+        const dt = distanceTransform[idx];
+        const score = dSpawn * 2 - Math.min(dt, 6) * 0.8 + ((terrain[idx] & 2) !== 0 ? 3 : 0);
+        if (score < bestScore) {
+          bestScore = score;
+          tower = { x, y };
+        }
+      }
+    }
+  }
+
+  return { sourceContainers, controllerContainer, tower, extensions };
 }
 
 /** Heap-cached room plan computed once per global reset. */
@@ -252,6 +277,14 @@ export function ensureConstructionSites(room: Room, plan: RoomPlan): void {
       room.createConstructionSite(cc.x, cc.y, STRUCTURE_CONTAINER);
     }
   }
+
+  // Stage 4 (RCL 3+): Tower (defense + zero-commute remote container maintenance)
+  if (rcl >= 3 && plan.tower) {
+    const t = plan.tower;
+    if (!hasStructureOrSite(room, t.x, t.y, STRUCTURE_TOWER)) {
+      room.createConstructionSite(t.x, t.y, STRUCTURE_TOWER);
+    }
+  }
 }
 
 /** Draws subtle blueprint markers on `RoomVisual` for planned-but-unbuilt structures. */
@@ -275,6 +308,15 @@ export function drawPlanBlueprints(room: Room, plan: RoomPlan): void {
       stroke: "#a78bfa",
       opacity: 0.55,
       strokeWidth: 0.07,
+    });
+  }
+  if (plan.tower) {
+    v.circle(plan.tower.x, plan.tower.y, {
+      radius: 0.38,
+      fill: "transparent",
+      stroke: "#f43f5e",
+      opacity: 0.65,
+      strokeWidth: 0.08,
     });
   }
 }

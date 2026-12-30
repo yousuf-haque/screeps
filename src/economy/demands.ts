@@ -4,8 +4,8 @@
  * Every energy consumer in the room posts a demand with an explicit economic priority tier:
  *   1. `refill`           — capital reproduction (spawns & extensions keep the workforce alive)
  *   2. `controller_guard` — prevents RCL downgrade loss when timer runs low
- *   3. `repair`           — capital upkeep (containers decay 50 hits/tick; repair below 80% HP)
- *   4. `build`            — capital investment (extensions, containers, roads)
+ *   3. `repair`           — capital upkeep using a Schmitt-trigger hysteresis band (50% -> 95% HP)
+ *   4. `build`            — capital investment (towers, extensions, containers, roads)
  *   5. `upgrade`          — growth / infinite surplus sink
  */
 export type DemandKind = "refill" | "controller_guard" | "repair" | "build" | "upgrade";
@@ -19,7 +19,24 @@ export const DEMAND_PRIORITY: Record<DemandKind, number> = {
 };
 
 export const CONTROLLER_GUARD_TICKS = 3000;
-export const CONTAINER_REPAIR_THRESHOLD = 0.8;
+
+/**
+ * Schmitt-trigger hysteresis band for container maintenance:
+ * - Start repairing only once a container falls below 50% HP (125,000 / 250,000).
+ * - Keep repairing until it reaches 95% HP (237,500 / 250,000).
+ *
+ * Eliminates bang-bang "chattering" where a single 80% threshold caused all workers to walk
+ * 74 tiles round-trip every ~100 ticks just to tap-repair 400 hits.
+ */
+export const REPAIR_START_THRESHOLD = 0.5;
+export const REPAIR_STOP_THRESHOLD = 0.95;
+
+/** Pure Schmitt-trigger predicate for container repair hysteresis. */
+export function needsContainerRepair(hits: number, hitsMax: number, isActiveTarget: boolean): boolean {
+  if (hitsMax <= 0) return false;
+  const ratio = hits / hitsMax;
+  return isActiveTarget ? ratio < REPAIR_STOP_THRESHOLD : ratio < REPAIR_START_THRESHOLD;
+}
 
 export interface DemandCandidate<T = unknown> {
   kind: DemandKind;
@@ -54,6 +71,10 @@ export type RoomDemand =
 export interface DemandOptions {
   /** Set false when dedicated haulers are handling spawn/extension refills. */
   includeRefill?: boolean;
+  /** Set false when an active Tower handles container repair remotely (or another worker owns the lock). */
+  includeRepair?: boolean;
+  /** If this worker already holds a repair lock, keep servicing it until 95% HP. */
+  lockedRepairId?: Id<StructureContainer>;
 }
 
 /** Collects open energy demands in `room` and selects the best sink for `creep`. */
@@ -63,7 +84,7 @@ export function findBestDemand(
   containers: readonly StructureContainer[] = [],
   options: DemandOptions = {},
 ): RoomDemand | undefined {
-  const { includeRefill = true } = options;
+  const { includeRefill = true, includeRepair = true, lockedRepairId } = options;
   const candidates: DemandCandidate<RoomDemand>[] = [];
 
   if (includeRefill) {
@@ -98,20 +119,31 @@ export function findBestDemand(
     });
   }
 
-  for (const container of containers) {
-    if (container.hits < container.hitsMax * CONTAINER_REPAIR_THRESHOLD) {
-      candidates.push({
-        kind: "repair",
-        distance: creep.pos.getRangeTo(container),
-        target: { kind: "repair", target: container },
-      });
+  if (includeRepair) {
+    for (const container of containers) {
+      const isLocked = lockedRepairId === container.id;
+      if (needsContainerRepair(container.hits, container.hitsMax, isLocked)) {
+        // Strongly prefer finishing our currently locked target before switching.
+        const dist = isLocked ? -100 : creep.pos.getRangeTo(container);
+        candidates.push({
+          kind: "repair",
+          distance: dist,
+          target: { kind: "repair", target: container },
+        });
+      }
     }
   }
 
   for (const site of room.find(FIND_MY_CONSTRUCTION_SITES)) {
-    // Prioritize Extensions (unlock 550e miners fast) -> Containers -> other structures.
+    // Prioritize Tower (defense + zero-commute repair) -> Extensions -> Containers -> other sites.
     const typeBias =
-      site.structureType === STRUCTURE_EXTENSION ? -40 : site.structureType === STRUCTURE_CONTAINER ? -20 : 0;
+      site.structureType === STRUCTURE_TOWER
+        ? -60
+        : site.structureType === STRUCTURE_EXTENSION
+          ? -40
+          : site.structureType === STRUCTURE_CONTAINER
+            ? -20
+            : 0;
     candidates.push({
       kind: "build",
       distance: creep.pos.getRangeTo(site) + typeBias,

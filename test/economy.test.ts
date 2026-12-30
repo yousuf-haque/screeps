@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { selectDemand } from "../src/economy/demands";
+import { needsContainerRepair, selectDemand } from "../src/economy/demands";
 import {
   computeNeededHaulerCarry,
   computeTargetWorkers,
@@ -110,5 +110,23 @@ describe("Milestone 2 specialized roles & transport economics", () => {
     const miner550 = designMinerBody(550)!;
     // 6 parts * 3 = 18 spawn ticks + 20 tiles * 5 ticks/tile + 5 safety = 123 ticks
     expect(minerReplacementLeadTime(miner550, 20)).toBe(123);
+  });
+
+  it("enforces Schmitt-trigger hysteresis (50% start -> 95% stop) to prevent repair chattering", () => {
+    const max = 250_000;
+    // Descending without lock: stays OFF until strictly below 50%
+    expect(needsContainerRepair(max * 0.9, max, false)).toBe(false);
+    expect(needsContainerRepair(max * 0.8, max, false)).toBe(false);
+    expect(needsContainerRepair(max * 0.5, max, false)).toBe(false);
+    expect(needsContainerRepair(max * 0.49, max, false)).toBe(true);
+
+    // Ascending with active lock: stays ON through the entire deadband until >= 95%
+    expect(needsContainerRepair(max * 0.5, max, true)).toBe(true);
+    expect(needsContainerRepair(max * 0.8, max, true)).toBe(true);
+    expect(needsContainerRepair(max * 0.94, max, true)).toBe(true);
+    expect(needsContainerRepair(max * 0.95, max, true)).toBe(false);
+
+    // Once released at 95%, stays OFF at 94% (no chattering!)
+    expect(needsContainerRepair(max * 0.94, max, false)).toBe(false);
   });
 });

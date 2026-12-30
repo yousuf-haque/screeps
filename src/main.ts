@@ -4,6 +4,7 @@ import { findRoomBuffers } from "./economy/buffers";
 import { runHaulers } from "./economy/hauler";
 import { runMiners } from "./economy/miner";
 import { runSpawner } from "./economy/spawner";
+import { runTowers } from "./economy/tower";
 import { runWorkers } from "./economy/worker";
 import { drawPlanBlueprints, ensureConstructionSites, getRoomPlan } from "./room/planner";
 import { surveyRoom } from "./room/survey";
@@ -49,11 +50,12 @@ export function loop(): void {
     const haulers = myCreeps.filter((c) => c.memory.role === "hauler");
     const workers = myCreeps.filter((c) => !c.memory.role || c.memory.role === "worker");
 
+    const maintenanceTowers = runTowers(room, buffers.allContainers);
     const isSpawning = runSpawner(room, survey, plan, buffers, { miners, haulers, workers });
     const reports = [
       ...runMiners(miners),
       ...runHaulers(room, buffers, haulers, workers),
-      ...runWorkers(room, survey, buffers, workers, haulers.length),
+      ...runWorkers(room, survey, buffers, workers, haulers.length, maintenanceTowers > 0),
     ];
 
     recordAndDrawTelemetry(
