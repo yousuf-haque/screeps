@@ -48,13 +48,22 @@ export function designGeneralistBody(energyBudget: number): BodySpec | undefined
 }
 
 /**
- * Designs a stationary extractor (`miner`) body: pure `WORK` + minimal `MOVE`, 0 `CARRY`.
- * At 550e (RCL 2 with 5 Extensions): `[5xWORK, 1xMOVE]` mines 10 e/t, saturating a Source 100%!
+ * Designs a stationary extractor (`miner`) body:
+ * - Standard (container drop): pure `WORK` + minimal `MOVE`, 0 `CARRY` (`[5xWORK, 1-2xMOVE]`).
+ * - Linked (`hasLink = true`, RCL 5+): adds `2xCARRY` (`[5xWORK, 2xCARRY, 3xMOVE]` = 750e) so the
+ *   miner loads harvested energy straight into its adjacent teleport Link with zero lost ticks!
  */
-export function designMinerBody(energyBudget: number): BodySpec | undefined {
+export function designMinerBody(energyBudget: number, hasLink = false): BodySpec | undefined {
+  if (hasLink && energyBudget >= 750) {
+    return {
+      parts: ["work", "work", "work", "work", "work", "carry", "carry", "move", "move", "move"],
+      cost: 750,
+      workParts: 5,
+      carryParts: 2,
+      moveParts: 3,
+    };
+  }
   if (energyBudget < 250) return undefined;
-  // Reserve 1 MOVE (50e) and spend the rest on up to 5 WORK parts (100e each).
-  // At 600e+ (RCL 3), add a second MOVE to halve initial walk-in time.
   const moveParts = energyBudget >= 600 ? 2 : 1;
   const workParts = Math.min(5, Math.floor((energyBudget - moveParts * PART_COST.move) / PART_COST.work));
   if (workParts < 2) return undefined;
@@ -298,16 +307,22 @@ export function runSpawner(
 
   const capBudget = room.energyCapacityAvailable;
 
-  // 3. Static Miners (with lead-time pre-spawning for zero source downtime)
-  const minerBody = designMinerBody(capBudget);
-  if (minerBody && specializedSources.length > 0) {
+  // 3. Static Miners (with lead-time pre-spawning; link-equipped sources get CARRY-equipped miners)
+  if (specializedSources.length > 0) {
     for (const src of specializedSources) {
       const container = buffers.sourceContainers.get(src.id)!;
+      const isLinked = buffers.sourceLinks.has(src.id) && buffers.controllerLink !== undefined;
+      const minerBody = designMinerBody(capBudget, isLinked);
+      if (!minerBody) continue;
+
       const dSpawn = src.distToSpawn < UNREACHABLE ? src.distToSpawn : 15;
       const leadTime = minerReplacementLeadTime(minerBody, dSpawn);
 
       const hasHealthyMiner = fleet.miners.some(
-        (m) => m.memory.sourceId === src.id && (m.spawning || (m.ticksToLive ?? 1500) > leadTime),
+        (m) =>
+          m.memory.sourceId === src.id &&
+          (!isLinked || m.getActiveBodyparts(CARRY) > 0) &&
+          (m.spawning || (m.ticksToLive ?? 1500) > leadTime),
       );
       if (!hasHealthyMiner) {
         if (room.energyAvailable < minerBody.cost) return false;
@@ -322,9 +337,13 @@ export function runSpawner(
     }
   }
 
-  // 4. Dedicated Haulers (sized from BFS round-trip transport capacity; 2:1 ratio once roads are paved)
+  // 4. Dedicated Haulers (sized from unlinked sources' haul distance; linked sources teleport via Links!)
   if (specializedSources.length > 0) {
-    const targetCarry = computeNeededHaulerCarry(specializedSources);
+    const unlinkedSources = specializedSources.filter(
+      (s) => !(buffers.sourceLinks.has(s.id) && buffers.controllerLink !== undefined),
+    );
+    // Keep at least 6 CARRY parts even if all sources are linked so Spawn/Towers/Storage stay serviced.
+    const targetCarry = Math.max(6, computeNeededHaulerCarry(unlinkedSources));
     const activeCarry = fleet.haulers.reduce((sum, h) => sum + h.getActiveBodyparts(CARRY), 0);
     if (activeCarry < targetCarry && fleet.haulers.length < MAX_HAULERS) {
       const roadsReady = areRoadsReady(room, plan);

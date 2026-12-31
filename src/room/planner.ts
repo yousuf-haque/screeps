@@ -19,6 +19,10 @@ export interface RoomPlan {
   tower2?: GridPoint;
   /** Central RCL 4 Storage warehouse (1M energy hub-and-spoke buffer). */
   storage?: GridPoint;
+  /** RCL 5 Sender Link adjacent to the farthest Source's container (eliminates longest haul!). */
+  sourceLink?: SourceContainerPlan;
+  /** RCL 5 Receiver Link adjacent to the Controller Container for zero-walk upgrading. */
+  controllerLink?: GridPoint;
   /** Up to 30 checkerboard extension slots for RCL 2-5, sorted nearest/most open first. */
   extensions: GridPoint[];
   /** Shared trunk highways computed via Rust/WASM Weighted Dijkstra (avoids swamps, merges legs). */
@@ -232,6 +236,70 @@ export function computeRoomPlan(input: RoomPlanInput): RoomPlan {
     }
   }
 
+  // 5b. RCL 5 Energy Teleport Links:
+  //     - Sender Link next to the FARTHEST Source's container (saves the most hauler CARRY!).
+  //     - Receiver Link adjacent to the Controller Container (range <= 3 from Controller).
+  let sourceLink: SourceContainerPlan | undefined;
+  if (sourceContainers.length > 0) {
+    // Pick the source container with the longest distance to Controller (ties broken by Spawn dist).
+    let farthest = sourceContainers[0];
+    let maxDist = -1;
+    for (const sc of sourceContainers) {
+      const idx = keyOf(sc.x, sc.y);
+      const d = controllerDistGrid[idx] < UNREACHABLE ? controllerDistGrid[idx] : spawnDistGrid[idx];
+      if (d > maxDist) {
+        maxDist = d;
+        farthest = sc;
+      }
+    }
+    let bestTile: GridPoint | undefined;
+    let bestScore = Infinity;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const nx = farthest.x + dx;
+        const ny = farthest.y + dy;
+        if (!isBuildable(terrain, nx, ny)) continue;
+        const idx = keyOf(nx, ny);
+        if (reserved.has(idx)) continue;
+        const openN = count_open_neighbors(terrain, nx, ny);
+        // Prefer tiles with fewer open neighbors so we don't block a wide mining lane.
+        const score = openN + ((terrain[idx] & 2) !== 0 ? 1 : 0);
+        if (score < bestScore) {
+          bestScore = score;
+          bestTile = { x: nx, y: ny };
+        }
+      }
+    }
+    if (bestTile) {
+      sourceLink = { sourceId: farthest.sourceId, x: bestTile.x, y: bestTile.y };
+      reserved.add(keyOf(bestTile.x, bestTile.y));
+    }
+  }
+
+  let controllerLink: GridPoint | undefined;
+  if (controllerContainer && controllerPos) {
+    let bestScore = Infinity;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const nx = controllerContainer.x + dx;
+        const ny = controllerContainer.y + dy;
+        if (!isBuildable(terrain, nx, ny)) continue;
+        const idx = keyOf(nx, ny);
+        if (reserved.has(idx)) continue;
+        const rangeToCtrl = chebyshev({ x: nx, y: ny }, controllerPos);
+        if (rangeToCtrl > 3) continue;
+        const score = rangeToCtrl * 5 + spawnDistGrid[idx] * 0.2;
+        if (score < bestScore) {
+          bestScore = score;
+          controllerLink = { x: nx, y: ny };
+        }
+      }
+    }
+    if (controllerLink) reserved.add(keyOf(controllerLink.x, controllerLink.y));
+  }
+
   // 6. Weighted Dijkstra Road Network: connect Hub (Spawn/Storage) <-> Source Containers <-> Controller Container.
   const roadMask = new Uint8Array(ROOM_SIZE * ROOM_SIZE);
   const roadTerrain = new Uint8Array(terrain);
@@ -239,6 +307,8 @@ export function computeRoomPlan(input: RoomPlanInput): RoomPlan {
   if (tower) roadTerrain[keyOf(tower.x, tower.y)] = 1;
   if (tower2) roadTerrain[keyOf(tower2.x, tower2.y)] = 1;
   if (storage) roadTerrain[keyOf(storage.x, storage.y)] = 1;
+  if (sourceLink) roadTerrain[keyOf(sourceLink.x, sourceLink.y)] = 1;
+  if (controllerLink) roadTerrain[keyOf(controllerLink.x, controllerLink.y)] = 1;
 
   const roadLegs: [GridPoint, GridPoint][] = [];
   const hub = storage ?? spawnPos;
@@ -268,7 +338,17 @@ export function computeRoomPlan(input: RoomPlanInput): RoomPlan {
     }
   }
 
-  return { sourceContainers, controllerContainer, tower, tower2, storage, extensions, roads };
+  return {
+    sourceContainers,
+    controllerContainer,
+    tower,
+    tower2,
+    storage,
+    sourceLink,
+    controllerLink,
+    extensions,
+    roads,
+  };
 }
 
 /** Heap-cached room plan computed once per global reset. */
@@ -380,11 +460,20 @@ export function ensureConstructionSites(room: Room, plan: RoomPlan): void {
     }
   }
 
-  // Stage 5 (RCL 4+): Storage (1M hub warehouse) + remaining Extensions (batched 5 sites at a time)
+  // Stage 5 (RCL 4+): Storage (1M hub warehouse) + RCL 5 Energy Links + remaining Extensions (batched 5)
   if (rcl >= 4 && plan.storage && !room.storage) {
     const st = plan.storage;
     if (!hasStructureOrSite(room, st.x, st.y, STRUCTURE_STORAGE)) {
       room.createConstructionSite(st.x, st.y, STRUCTURE_STORAGE);
+    }
+  }
+
+  if (rcl >= 5 && room.storage) {
+    for (const linkPos of [plan.sourceLink, plan.controllerLink]) {
+      if (!linkPos) continue;
+      if (!hasStructureOrSite(room, linkPos.x, linkPos.y, STRUCTURE_LINK)) {
+        room.createConstructionSite(linkPos.x, linkPos.y, STRUCTURE_LINK);
+      }
     }
   }
 
@@ -469,6 +558,16 @@ export function drawPlanBlueprints(room: Room, plan: RoomPlan): void {
       stroke: "#10b981",
       opacity: 0.7,
       strokeWidth: 0.09,
+    });
+  }
+  for (const lk of [plan.sourceLink, plan.controllerLink]) {
+    if (!lk) continue;
+    v.circle(lk.x, lk.y, {
+      radius: 0.32,
+      fill: "transparent",
+      stroke: "#06b6d4",
+      opacity: 0.7,
+      strokeWidth: 0.08,
     });
   }
 }

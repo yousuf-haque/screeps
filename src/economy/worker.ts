@@ -96,6 +96,12 @@ function runAcquireEnergy(room: Room, buffers: RoomBuffers, creep: Creep, hauler
   const hasSites = room.find(FIND_MY_CONSTRUCTION_SITES).length > 0;
   const storage = buffers.storage;
   const cc = buffers.controllerContainer;
+  const cLink = buffers.controllerLink;
+
+  // 0. Drain the RCL 5 Controller Link first so it stays ready for the next 800e teleport!
+  if (!hasSites && cLink && cLink.store.getUsedCapacity(RESOURCE_ENERGY) >= 50) {
+    return withdrawOrMove(creep, cLink);
+  }
 
   // 1. If actively building near the base and Storage has energy, withdraw from the closer of Storage / CC.
   if (hasSites && storage && storage.store.getUsedCapacity(RESOURCE_ENERGY) >= 200) {
@@ -168,7 +174,10 @@ function runAcquireEnergy(room: Room, buffers: RoomBuffers, creep: Creep, hauler
   return { activity: "idle", energyHarvested: 0 };
 }
 
-function withdrawOrMove(creep: Creep, container: StructureContainer | StructureStorage): CreepActivityReport {
+function withdrawOrMove(
+  creep: Creep,
+  container: StructureContainer | StructureStorage | StructureLink,
+): CreepActivityReport {
   const res = creep.withdraw(container, RESOURCE_ENERGY);
   if (res === OK) return { activity: "work", energyHarvested: 0 };
   if (res === ERR_NOT_IN_RANGE) {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { needsContainerRepair, selectDemand } from "../src/economy/demands";
 import { selectBestPickup } from "../src/economy/hauler";
+import { shouldTransferLink } from "../src/economy/link";
 import {
   computeNeededHaulerCarry,
   computeTargetWorkers,
@@ -126,12 +127,27 @@ describe("Milestone 2 specialized roles & transport economics", () => {
   });
 
   it("spreads haulers across containers via pickup reservations instead of double-booking", () => {
-    // Both containers have 400 energy; Hauler 1 already claimed 400 from src1.
+    // Spreads haulers across containers via pickup reservations instead of double-booking
     const chosen = selectBestPickup([
       { id: "src1", energy: 400, claimed: 400, range: 5, isDrop: false },
       { id: "src2", energy: 400, claimed: 0, range: 15, isDrop: false },
     ]);
     expect(chosen?.id).toBe("src2");
+  });
+
+  it("designs CARRY-equipped link miners and fires RCL 5 teleport transfers cleanly", () => {
+    const linkMiner = designMinerBody(1300, true)!;
+    expect(linkMiner.workParts).toBe(5);
+    expect(linkMiner.carryParts).toBe(2);
+    expect(linkMiner.moveParts).toBe(3);
+    expect(linkMiner.cost).toBe(750);
+
+    // Link transfer rules: respects cooldown & receiver space, fires at >=700 or >=400 when receiver nearly empty
+    expect(shouldTransferLink(800, 1, 800)).toBe(false); // on cooldown
+    expect(shouldTransferLink(800, 0, 100)).toBe(false); // receiver almost full
+    expect(shouldTransferLink(700, 0, 400)).toBe(true); // full batch ready
+    expect(shouldTransferLink(400, 0, 700)).toBe(true); // receiver nearly empty
+    expect(shouldTransferLink(300, 0, 800)).toBe(false); // wait to batch
   });
 
   it("enforces Schmitt-trigger hysteresis (50% start -> 95% stop) to prevent repair chattering", () => {

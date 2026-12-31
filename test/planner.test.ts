@@ -73,7 +73,7 @@ describe("Automated RCL 2-3 room planner on live shard3/E57S45 terrain", () => {
       occupied.add(key);
     }
 
-    // RCL 3 Tower 1, RCL 4 Storage, and RCL 5 Tower 2 placed cleanly on the same checkerboard
+    // RCL 3 Tower 1, RCL 4 Storage, RCL 5 Tower 2, and RCL 5 Energy Links placed without overlap
     for (const structure of [plan.tower, plan.storage, plan.tower2]) {
       expect(structure).toBeDefined();
       const s = structure!;
@@ -83,6 +83,17 @@ describe("Automated RCL 2-3 room planner on live shard3/E57S45 terrain", () => {
       expect(occupied.has(key)).toBe(false);
       occupied.add(key);
     }
+
+    // RCL 5 Source Link sits adjacent to the farthest Source's container (Source 2 @ (3,30))
+    expect(plan.sourceLink).toBeDefined();
+    expect(plan.controllerLink).toBeDefined();
+    for (const lk of [plan.sourceLink!, plan.controllerLink!]) {
+      expect(terrain[lk.y * ROOM_SIZE + lk.x] & 1).toBe(0);
+      const key = `${lk.x},${lk.y}`;
+      expect(occupied.has(key)).toBe(false);
+      occupied.add(key);
+    }
+    expect(Math.max(Math.abs(plan.controllerLink!.x - cc.x), Math.abs(plan.controllerLink!.y - cc.y))).toBe(1);
 
     // Weighted Dijkstra road network connects Spawn, Sources, and Controller without colliding with buildings
     expect(plan.roads.length).toBeGreaterThan(25);

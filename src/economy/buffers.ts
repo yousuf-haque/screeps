@@ -7,11 +7,15 @@ export interface RoomBuffers {
   controllerContainer?: StructureContainer;
   /** Central RCL 4+ Storage warehouse (1,000,000 capacity). */
   storage?: StructureStorage;
+  /** Built RCL 5+ Sender Links adjacent to Sources (keyed by Source ID). */
+  sourceLinks: Map<Id<Source>, StructureLink>;
+  /** Built RCL 5+ Receiver Link adjacent to the Controller Container. */
+  controllerLink?: StructureLink;
   /** All built containers in the room (used for decay maintenance). */
   allContainers: StructureContainer[];
 }
 
-/** Discovers built container buffers matching our room plan. */
+/** Discovers built containers, Storage, and RCL 5+ Links matching our room plan. */
 export function findRoomBuffers(room: Room, plan: RoomPlan): RoomBuffers {
   const allContainers = room.find(FIND_STRUCTURES, {
     filter: (s): s is StructureContainer => s.structureType === STRUCTURE_CONTAINER,
@@ -34,5 +38,27 @@ export function findRoomBuffers(room: Room, plan: RoomPlan): RoomBuffers {
     controllerContainer = allContainers.find((c) => !usedIds.has(c.id) && c.pos.x === x && c.pos.y === y);
   }
 
-  return { sourceContainers, controllerContainer, storage: room.storage, allContainers };
+  const allLinks = room.find(FIND_MY_STRUCTURES, {
+    filter: (s): s is StructureLink => s.structureType === STRUCTURE_LINK,
+  });
+  const sourceLinks = new Map<Id<Source>, StructureLink>();
+  if (plan.sourceLink) {
+    const sl = allLinks.find((l) => l.pos.x === plan.sourceLink!.x && l.pos.y === plan.sourceLink!.y);
+    if (sl) sourceLinks.set(plan.sourceLink.sourceId as Id<Source>, sl);
+  }
+  let controllerLink: StructureLink | undefined;
+  if (plan.controllerLink) {
+    controllerLink = allLinks.find(
+      (l) => l.pos.x === plan.controllerLink!.x && l.pos.y === plan.controllerLink!.y,
+    );
+  }
+
+  return {
+    sourceContainers,
+    controllerContainer,
+    storage: room.storage,
+    sourceLinks,
+    controllerLink,
+    allContainers,
+  };
 }
