@@ -37,6 +37,9 @@ TypeScript-first Screeps bot with Rust/WASM compute kernels, orchestrated with [
    mise run deploy:api --dry-run # inspect payload without uploading
    ```
 
+   **Option C — Auto-deploy via GitHub Actions:**
+   Push to `main` automatically runs `mise run test` and `mise run deploy:api` via `.github/workflows/deploy.yml` once you add `SCREEPS_TOKEN` under **GitHub Repo → Settings → Secrets and variables → Actions**.
+
 ## Layout
 
 - `mise.toml` & `rust-toolchain.toml` — pinned Node 24, pnpm, Rust (`wasm32-unknown-unknown`), and `wasm-pack`, plus incremental task DAG.

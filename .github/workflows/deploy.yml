@@ -1,0 +1,58 @@
+name: Test & Deploy to Screeps
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: screeps-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned toolchains via mise
+        uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - name: Cache Cargo and pnpm artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            ~/.local/share/pnpm/store
+          key: ${{ runner.os }}-deps-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-deps-
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Rust and TypeScript/WASM tests
+        run: mise run test
+
+      - name: Build and verify bundle (PR dry-run)
+        if: github.event_name == 'pull_request'
+        env:
+          SCREEPS_BRANCH: main
+        run: mise run deploy:api --dry-run
+
+      - name: Build and deploy to Screeps World
+        if: github.event_name != 'pull_request'
+        env:
+          SCREEPS_TOKEN: ${{ secrets.SCREEPS_TOKEN }}
+          SCREEPS_BRANCH: main
+        run: mise run deploy:api
