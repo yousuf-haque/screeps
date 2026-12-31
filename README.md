@@ -45,7 +45,7 @@ TypeScript-first Screeps bot with Rust/WASM compute kernels, orchestrated with [
 - `mise.toml` & `rust-toolchain.toml` — pinned Node 24, pnpm, Rust (`wasm32-unknown-unknown`), and `wasm-pack`, plus incremental task DAG.
 - `crates/kernel/` — pure Rust compute crate compiled via `wasm-pack --target web` into `src/wasm/` (gitignored).
 - `src/` — TypeScript bot code (`src/wasm.ts` wraps synchronous WASM loading via Screeps' native binary `require()`).
-- `docs/` — interactive HTML Explorable Explanations (`mise run docs` serves them at `http://127.0.0.1:4173/docs/` using the live compiled WASM binary).
+- `docs/` — interactive HTML Evergreen Notes & WASM labs (`mise run docs` locally at `http://127.0.0.1:4173/docs/`, and auto-published to GitHub Pages at `https://yousuf-haque.github.io/screeps/` via `.github/workflows/pages.yml`).
 - `rollup.config.ts` — bundles `src/main.ts` → `dist/main.js` (+ sourcemap) and emits `dist/screeps_kernel.wasm`.
 - `scripts/upload.ts` — zero-dep Node 24 uploader for atomic `POST /api/user/code` deploys (JS, sourcemaps, `.wasm` binary modules).
 - `test/` — Vitest integration tests exercising the compiled `.wasm` binary directly in Node 24.

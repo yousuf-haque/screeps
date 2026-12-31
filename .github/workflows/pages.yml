@@ -1,0 +1,103 @@
+name: Publish Interactive Docs to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "mise.toml"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned toolchains via mise
+        uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-pages-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-pages-
+
+      - name: Build Rust/WASM kernel for browser labs
+        run: mise run build:wasm
+
+      - name: Assemble static site
+        run: |
+          rm -rf _site
+          mkdir -p _site/wasm _site/data
+          cp -R docs/. _site/
+          cp src/wasm/screeps_kernel.js src/wasm/screeps_kernel_bg.wasm _site/wasm/
+          touch _site/.nojekyll
+
+      - name: Snapshot public Segment 90 telemetry (optional)
+        env:
+          SCREEPS_TOKEN: ${{ secrets.SCREEPS_TOKEN }}
+        run: |
+          if [ -z "$SCREEPS_TOKEN" ]; then
+            echo "No SCREEPS_TOKEN set; skipping telemetry snapshot."
+            exit 0
+          fi
+          node --input-type=module -e '
+          import fs from "node:fs";
+          const res = await fetch("https://screeps.com/api/user/memory-segment?segment=90&shard=shard3", {
+            headers: { "X-Token": process.env.SCREEPS_TOKEN }
+          });
+          const body = await res.json();
+          if (res.ok && body.data) {
+            const parsed = JSON.parse(body.data);
+            fs.writeFileSync("_site/data/telemetry-snapshot.json", JSON.stringify({
+              shard: "shard3",
+              room: parsed.room ?? "E57S45",
+              segment: 90,
+              liveCount: parsed.rows.length,
+              totalCount: parsed.rows.length,
+              fetchedAt: new Date().toISOString(),
+              rows: parsed.rows
+            }));
+          }
+          '
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

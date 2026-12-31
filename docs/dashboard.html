@@ -355,27 +355,43 @@
         const warnBox = document.getElementById("warn-box");
         statusNote.textContent = "fetching…";
         try {
-          const res = await fetch("/api/telemetry");
+          let res = await fetch("/api/telemetry");
+          let isStatic = false;
+          if (!res.ok) {
+            res = await fetch("./data/telemetry-snapshot.json");
+            isStatic = true;
+          }
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
           const data = await res.json();
           lastMeta = data;
           allRows = data.rows ?? [];
 
-          document.getElementById("top-meta").textContent =
-            `${data.shard} / ${data.room} · Segment ${data.segment} (${data.liveCount} live, ${data.totalCount} archived)`;
-          statusNote.textContent = `updated ${new Date(data.fetchedAt).toLocaleTimeString()}`;
+          document.getElementById("top-meta").textContent = isStatic
+            ? `${data.shard} / ${data.room} · Published Snapshot (${data.totalCount} rows)`
+            : `${data.shard} / ${data.room} · Segment ${data.segment} (${data.liveCount} live, ${data.totalCount} archived)`;
+          statusNote.textContent = isStatic
+            ? `snapshot from ${new Date(data.fetchedAt).toLocaleString()}`
+            : `updated ${new Date(data.fetchedAt).toLocaleTimeString()}`;
 
           if (data.warning) {
             warnBox.style.display = "block";
             warnBox.textContent = data.warning;
+          } else if (isStatic) {
+            warnBox.style.display = "block";
+            warnBox.textContent =
+              'Viewing a static snapshot published by GitHub Pages. Run "mise run docs" locally for live refresh from Screeps.';
           } else {
             warnBox.style.display = "none";
           }
 
           renderAll(data);
         } catch (err) {
-          statusNote.textContent = "failed";
+          statusNote.textContent = "unavailable";
           warnBox.style.display = "block";
-          warnBox.textContent = `Could not load /api/telemetry (make sure you started this via "mise run docs"): ${err.message}`;
+          warnBox.textContent =
+            'Live telemetry requires running "mise run docs" locally (so your Screeps API token stays server-side).';
         }
       }
 

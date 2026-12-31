@@ -134,7 +134,12 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  const normalized = path.normalize(pathname).replace(/^(\.\.(\/|\\|$))+/, "");
+  // Map `/docs/wasm/*` -> `src/wasm/*` so `./wasm/screeps_kernel.js` works identically locally and on GitHub Pages.
+  const mappedPath = pathname.startsWith("/docs/wasm/")
+    ? `/src/wasm/${pathname.slice("/docs/wasm/".length)}`
+    : pathname;
+
+  const normalized = path.normalize(mappedPath).replace(/^(\.\.(\/|\\|$))+/, "");
   let filePath = path.join(ROOT, normalized);
 
   if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {
