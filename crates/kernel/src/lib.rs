@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use wasm_bindgen::prelude::*;
 
 /// Standard Screeps room width/height in tiles.
@@ -6,6 +8,8 @@ pub const ROOM_SIZE: usize = 50;
 pub const GRID_LEN: usize = ROOM_SIZE * ROOM_SIZE;
 /// Bitmask for impassable wall tiles in `RoomTerrain.getRawBuffer()`.
 pub const TERRAIN_MASK_WALL: u8 = 1;
+/// Bitmask for high-fatigue swamp tiles in `RoomTerrain.getRawBuffer()`.
+pub const TERRAIN_MASK_SWAMP: u8 = 2;
 /// Sentinel distance for walls and unreachable tiles.
 pub const UNREACHABLE: u8 = 255;
 
@@ -162,6 +166,116 @@ pub fn distance_transform(terrain: &[u8]) -> Vec<u8> {
     dt
 }
 
+/// Computes a minimum-cost 8-connected path between `(start_x, start_y)` and `(goal_x, goal_y)`
+/// using Weighted Dijkstra with a binary min-heap.
+///
+/// Tile movement costs:
+/// - Existing / already-planned road (`road_mask[idx] != 0`): `1` (encourages shared trunk highways)
+/// - Plain (`terrain[idx] == 0`): `2`
+/// - Swamp (`terrain[idx] & 2 != 0`): `10` (5x fatigue penalty)
+/// - Wall or outer room border: impassable
+///
+/// Returns packed `[x0, y0, x1, y1, ...]` from start to goal (empty if unreachable).
+#[wasm_bindgen]
+pub fn weighted_shortest_path(
+    terrain: &[u8],
+    road_mask: &[u8],
+    start_x: u8,
+    start_y: u8,
+    goal_x: u8,
+    goal_y: u8,
+) -> Vec<u8> {
+    if terrain.len() != GRID_LEN || road_mask.len() != GRID_LEN {
+        return Vec::new();
+    }
+    let (sx, sy, gx, gy) = (
+        start_x as usize,
+        start_y as usize,
+        goal_x as usize,
+        goal_y as usize,
+    );
+    if sx >= ROOM_SIZE || sy >= ROOM_SIZE || gx >= ROOM_SIZE || gy >= ROOM_SIZE {
+        return Vec::new();
+    }
+
+    let start_idx = sy * ROOM_SIZE + sx;
+    let goal_idx = gy * ROOM_SIZE + gx;
+    if start_idx == goal_idx {
+        return vec![start_x, start_y];
+    }
+
+    const INF: u16 = u16::MAX;
+    const NO_PREV: u16 = u16::MAX;
+
+    let mut dist = [INF; GRID_LEN];
+    let mut prev = [NO_PREV; GRID_LEN];
+    let mut heap: BinaryHeap<Reverse<(u16, u16)>> = BinaryHeap::new();
+
+    dist[start_idx] = 0;
+    heap.push(Reverse((0, start_idx as u16)));
+
+    while let Some(Reverse((cost, cur_u16))) = heap.pop() {
+        let cur = cur_u16 as usize;
+        if cost > dist[cur] {
+            continue;
+        }
+        if cur == goal_idx {
+            break;
+        }
+
+        let cx = (cur % ROOM_SIZE) as isize;
+        let cy = (cur / ROOM_SIZE) as isize;
+
+        for (dx, dy) in NEIGHBORS {
+            let nx = cx + dx;
+            let ny = cy + dy;
+            // Keep roads off outer room exit borders (0 and 49).
+            if nx <= 0 || ny <= 0 || nx >= (ROOM_SIZE as isize) - 1 || ny >= (ROOM_SIZE as isize) - 1 {
+                continue;
+            }
+            let nidx = (ny as usize) * ROOM_SIZE + (nx as usize);
+            if nidx != goal_idx && is_wall(terrain, nidx) {
+                continue;
+            }
+
+            let step_cost: u16 = if road_mask[nidx] != 0 {
+                1
+            } else if (terrain[nidx] & TERRAIN_MASK_SWAMP) != 0 {
+                10
+            } else {
+                2
+            };
+
+            let next_cost = cost.saturating_add(step_cost);
+            if next_cost < dist[nidx] {
+                dist[nidx] = next_cost;
+                prev[nidx] = cur_u16;
+                heap.push(Reverse((next_cost, nidx as u16)));
+            }
+        }
+    }
+
+    if prev[goal_idx] == NO_PREV {
+        return Vec::new();
+    }
+
+    let mut rev_path: Vec<usize> = Vec::new();
+    let mut cur = goal_idx;
+    while cur != start_idx {
+        rev_path.push(cur);
+        cur = prev[cur] as usize;
+    }
+    rev_path.push(start_idx);
+    rev_path.reverse();
+
+    let mut out = Vec::with_capacity(rev_path.len() * 2);
+    for idx in rev_path {
+        out.push((idx % ROOM_SIZE) as u8);
+        out.push((idx / ROOM_SIZE) as u8);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +384,35 @@ mod tests {
                 assert_eq!(dt[idx], expected, "mismatch at ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn weighted_dijkstra_routes_around_swamps_and_reuses_roads() {
+        let mut terrain = empty_room();
+        let mut roads = vec![0u8; GRID_LEN];
+
+        // Put a 5-tile wide swamp bar across y = 10 from x = 10..15
+        for x in 10..=15 {
+            terrain[10 * ROOM_SIZE + x] = TERRAIN_MASK_SWAMP;
+        }
+        let path = weighted_shortest_path(&terrain, &roads, 8, 10, 17, 10);
+        assert!(!path.is_empty());
+        // Should dodge the swamp bar instead of walking straight through all 6 swamp tiles
+        let swamp_steps = path
+            .chunks_exact(2)
+            .filter(|p| (terrain[p[1] as usize * ROOM_SIZE + p[0] as usize] & TERRAIN_MASK_SWAMP) != 0)
+            .count();
+        assert_eq!(swamp_steps, 0);
+
+        // Now pave an existing road along y = 12 and verify Dijkstra merges onto it
+        for x in 8..=17 {
+            roads[12 * ROOM_SIZE + x] = 1;
+        }
+        let merged = weighted_shortest_path(&terrain, &roads, 8, 11, 17, 11);
+        let on_road = merged
+            .chunks_exact(2)
+            .filter(|p| roads[p[1] as usize * ROOM_SIZE + p[0] as usize] != 0)
+            .count();
+        assert!(on_road >= 6, "expected path to reuse existing road highway, got {on_road}");
     }
 }

@@ -93,6 +93,12 @@ describe("Milestone 2 specialized roles & transport economics", () => {
     expect(hauler550.moveParts).toBe(5);
     expect(hauler550.cost).toBe(500);
 
+    // On paved highways (`roadsReady = true`), 2:1 CARRY:MOVE carries 33% more per energy!
+    const roadHauler800 = designHaulerBody(800, true)!;
+    expect(roadHauler800.carryParts).toBe(10);
+    expect(roadHauler800.moveParts).toBe(5);
+    expect(roadHauler800.cost).toBe(750);
+
     const worker550 = designSpecialistWorkerBody(550)!;
     expect(worker550.workParts).toBe(3);
     expect(worker550.carryParts).toBe(2);

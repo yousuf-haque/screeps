@@ -1,4 +1,4 @@
-import type { RoomPlan } from "../room/planner";
+import { areRoadsReady, type RoomPlan } from "../room/planner";
 import type { RoomSurvey, SourceSurvey } from "../room/survey";
 import { UNREACHABLE } from "../wasm";
 import type { RoomBuffers } from "./buffers";
@@ -73,10 +73,27 @@ export function designMinerBody(energyBudget: number): BodySpec | undefined {
 }
 
 /**
- * Designs a dedicated `hauler` body: pure `[CARRY, MOVE]` units (100e each = 50 carry at full speed
- * on plains even when loaded, zero expensive `WORK` parts).
+ * Designs a dedicated `hauler` body (zero expensive `WORK` parts):
+ * - Unpaved plains (`roadsReady = false`): `[CARRY, MOVE]` units (100e per 50 carry; 1 tile/tick loaded).
+ * - Paved highways (`roadsReady = true`): `[CARRY, CARRY, MOVE]` units (150e per 100 carry = 75e per 50 carry;
+ *   33% more cargo per spawn energy because roads halve movement fatigue!).
  */
-export function designHaulerBody(energyBudget: number): BodySpec | undefined {
+export function designHaulerBody(energyBudget: number, roadsReady = false): BodySpec | undefined {
+  if (roadsReady && energyBudget >= 150) {
+    const units = Math.min(Math.floor(energyBudget / 150), 8); // up to 16 CARRY + 8 MOVE (1,200e)
+    const parts: BodyPartConstant[] = [];
+    for (let i = 0; i < units; i++) {
+      parts.push("carry", "carry", "move");
+    }
+    return {
+      parts,
+      cost: units * (2 * PART_COST.carry + PART_COST.move),
+      workParts: 0,
+      carryParts: units * 2,
+      moveParts: units,
+    };
+  }
+
   const units = Math.min(Math.floor(energyBudget / 100), 8);
   if (units < 1) return undefined;
 
@@ -280,12 +297,13 @@ export function runSpawner(
     }
   }
 
-  // 4. Dedicated Haulers (sized from BFS round-trip transport capacity)
+  // 4. Dedicated Haulers (sized from BFS round-trip transport capacity; 2:1 ratio once roads are paved)
   if (specializedSources.length > 0) {
     const targetCarry = computeNeededHaulerCarry(specializedSources);
     const activeCarry = fleet.haulers.reduce((sum, h) => sum + h.getActiveBodyparts(CARRY), 0);
     if (activeCarry < targetCarry && fleet.haulers.length < MAX_HAULERS) {
-      const haulerBody = designHaulerBody(capBudget);
+      const roadsReady = areRoadsReady(room, plan);
+      const haulerBody = designHaulerBody(capBudget, roadsReady);
       if (!haulerBody || room.energyAvailable < haulerBody.cost) return false;
       return spawn.spawnCreep(haulerBody.parts, `h-${Game.time}`, {
         memory: { role: "hauler", state: "pickup" },

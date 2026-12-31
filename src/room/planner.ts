@@ -1,4 +1,4 @@
-import { count_open_neighbors, ROOM_SIZE, UNREACHABLE } from "../wasm";
+import { count_open_neighbors, ROOM_SIZE, UNREACHABLE, weighted_shortest_path } from "../wasm";
 import type { RoomSurvey } from "./survey";
 
 export interface GridPoint {
@@ -17,6 +17,8 @@ export interface RoomPlan {
   tower?: GridPoint;
   /** Up to 10 checkerboard extension slots for RCL 2-3, sorted nearest/most open first. */
   extensions: GridPoint[];
+  /** Shared trunk highways computed via Rust/WASM Weighted Dijkstra (avoids swamps, merges legs). */
+  roads: GridPoint[];
 }
 
 export interface RoomPlanInput {
@@ -185,9 +187,44 @@ export function computeRoomPlan(input: RoomPlanInput): RoomPlan {
         }
       }
     }
+    if (tower) reserved.add(keyOf(tower.x, tower.y));
   }
 
-  return { sourceContainers, controllerContainer, tower, extensions };
+  // 5. Weighted Dijkstra Road Network: connect Spawn <-> Source Containers <-> Controller Container.
+  //    Updating `roadMask` after each leg makes later paths prefer existing planned roads (cost 1 vs 2),
+  //    naturally merging overlapping routes into shared trunk highways!
+  const roadMask = new Uint8Array(ROOM_SIZE * ROOM_SIZE);
+  // Treat immovable structures (extensions, tower, spawn, controller, sources) as walls for road routing.
+  const roadTerrain = new Uint8Array(terrain);
+  for (const ext of extensions) roadTerrain[keyOf(ext.x, ext.y)] = 1;
+  if (tower) roadTerrain[keyOf(tower.x, tower.y)] = 1;
+
+  const roadLegs: [GridPoint, GridPoint][] = [];
+  if (spawnPos) {
+    for (const sc of sourceContainers) roadLegs.push([spawnPos, sc]);
+    if (controllerContainer) roadLegs.push([spawnPos, controllerContainer]);
+  }
+  if (controllerContainer) {
+    for (const sc of sourceContainers) roadLegs.push([sc, controllerContainer]);
+  }
+
+  const roads: GridPoint[] = [];
+  const roadSeen = new Set<number>();
+  for (const [from, to] of roadLegs) {
+    const packed = weighted_shortest_path(roadTerrain, roadMask, from.x, from.y, to.x, to.y);
+    for (let i = 0; i + 1 < packed.length; i += 2) {
+      const rx = packed[i];
+      const ry = packed[i + 1];
+      const idx = keyOf(rx, ry);
+      roadMask[idx] = 1;
+      // Don't place roads on Spawn, Controller, Sources, Extensions, or Tower (roads under Containers are okay or skipped).
+      if (reserved.has(idx) || roadSeen.has(idx)) continue;
+      roadSeen.add(idx);
+      roads.push({ x: rx, y: ry });
+    }
+  }
+
+  return { sourceContainers, controllerContainer, tower, extensions, roads };
 }
 
 /** Heap-cached room plan computed once per global reset. */
@@ -281,15 +318,49 @@ export function ensureConstructionSites(room: Room, plan: RoomPlan): void {
   // Stage 4 (RCL 3+): Tower (defense + zero-commute remote container maintenance)
   if (rcl >= 3 && plan.tower) {
     const t = plan.tower;
-    if (!hasStructureOrSite(room, t.x, t.y, STRUCTURE_TOWER)) {
-      room.createConstructionSite(t.x, t.y, STRUCTURE_TOWER);
+    const towerBuilt = room.lookForAt(LOOK_STRUCTURES, t.x, t.y).some((s) => s.structureType === STRUCTURE_TOWER);
+    if (!towerBuilt) {
+      if (!hasStructureOrSite(room, t.x, t.y, STRUCTURE_TOWER)) {
+        room.createConstructionSite(t.x, t.y, STRUCTURE_TOWER);
+      }
+      return;
+    }
+
+    // Stage 5 (RCL 3+ once Tower is online): pave Weighted Dijkstra highways in batches of 5 sites
+    // so workers finish roads cleanly without cluttering the room with 60 simultaneous sites.
+    const activeRoadSites = room.find(FIND_MY_CONSTRUCTION_SITES, {
+      filter: (s) => s.structureType === STRUCTURE_ROAD,
+    }).length;
+    let remainingBudget = Math.max(0, 5 - activeRoadSites);
+    for (const r of plan.roads) {
+      if (remainingBudget <= 0) break;
+      if (!hasStructureOrSite(room, r.x, r.y, STRUCTURE_ROAD)) {
+        if (room.createConstructionSite(r.x, r.y, STRUCTURE_ROAD) === OK) {
+          remainingBudget--;
+        }
+      }
     }
   }
+}
+
+/** Returns true once at least 60% of planned road tiles are built (enabling 2:1 CARRY:MOVE haulers). */
+export function areRoadsReady(room: Room, plan: RoomPlan): boolean {
+  if (plan.roads.length === 0) return false;
+  let built = 0;
+  for (const r of plan.roads) {
+    if (room.lookForAt(LOOK_STRUCTURES, r.x, r.y).some((s) => s.structureType === STRUCTURE_ROAD)) {
+      built++;
+    }
+  }
+  return built / plan.roads.length >= 0.6;
 }
 
 /** Draws subtle blueprint markers on `RoomVisual` for planned-but-unbuilt structures. */
 export function drawPlanBlueprints(room: Room, plan: RoomPlan): void {
   const v = room.visual;
+  for (const r of plan.roads) {
+    v.circle(r.x, r.y, { radius: 0.1, fill: "#94a3b8", opacity: 0.28 });
+  }
   for (const ext of plan.extensions) {
     v.circle(ext.x, ext.y, { radius: 0.25, fill: "transparent", stroke: "#eab308", opacity: 0.35, strokeWidth: 0.06 });
   }

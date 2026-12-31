@@ -79,5 +79,14 @@ describe("Automated RCL 2-3 room planner on live shard3/E57S45 terrain", () => {
     expect((t.x + t.y) % 2).toBe(parity);
     expect(terrain[t.y * ROOM_SIZE + t.x] & 1).toBe(0);
     expect(occupied.has(`${t.x},${t.y}`)).toBe(false);
+    occupied.add(`${t.x},${t.y}`);
+
+    // Weighted Dijkstra road network connects Spawn, Sources, and Controller without colliding with buildings
+    expect(plan.roads.length).toBeGreaterThan(25);
+    expect(plan.roads.length).toBeLessThan(120); // shared highway merging keeps total road count compact
+    for (const r of plan.roads) {
+      expect(terrain[r.y * ROOM_SIZE + r.x] & 1).toBe(0);
+      expect(occupied.has(`${r.x},${r.y}`)).toBe(false);
+    }
   });
 });

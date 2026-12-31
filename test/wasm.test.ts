@@ -2,7 +2,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { minNeighborDistance } from "../src/room/survey";
-import { bfs_distances, count_open_neighbors, distance_transform, initWasm, ROOM_SIZE, UNREACHABLE } from "../src/wasm";
+import {
+  bfs_distances,
+  count_open_neighbors,
+  distance_transform,
+  initWasm,
+  ROOM_SIZE,
+  UNREACHABLE,
+  weighted_shortest_path,
+} from "../src/wasm";
 
 const WASM_PATH = path.resolve(import.meta.dirname, "../src/wasm/screeps_kernel_bg.wasm");
 
@@ -60,5 +68,19 @@ describe("Rust/WASM terrain BFS kernel", () => {
     expect(dt[25 * ROOM_SIZE + 25]).toBe(0); // wall pillar
     expect(dt[25 * ROOM_SIZE + 26]).toBe(1); // adjacent to pillar
     expect(dt[12 * ROOM_SIZE + 12]).toBe(12); // 12 away from top/left borders, 13 from pillar
+  });
+
+  it("computes swamp-avoiding weighted Dijkstra shortest paths in WASM", () => {
+    const terrain = makeEmptyTerrain();
+    const roadMask = new Uint8Array(ROOM_SIZE * ROOM_SIZE);
+    for (let x = 10; x <= 14; x++) terrain[10 * ROOM_SIZE + x] = 2; // swamp barrier
+
+    const path = weighted_shortest_path(terrain, roadMask, 8, 10, 16, 10);
+    expect(path.length).toBeGreaterThanOrEqual(4);
+    expect([path[0], path[1]]).toEqual([8, 10]);
+    expect([path[path.length - 2], path[path.length - 1]]).toEqual([16, 10]);
+    for (let i = 0; i < path.length; i += 2) {
+      expect(terrain[path[i + 1] * ROOM_SIZE + path[i]] & 2).toBe(0);
+    }
   });
 });
