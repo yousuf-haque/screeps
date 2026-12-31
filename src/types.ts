@@ -14,6 +14,8 @@ declare global {
     sourceId?: Id<Source>;
     containerPos?: { x: number; y: number };
     repairTargetId?: Id<StructureContainer>;
-    pickupTargetId?: Id<StructureContainer | Resource>;
+    pickupTargetId?: Id<StructureContainer | StructureStorage | Resource>;
+    /** Prevents hub-and-spoke haulers from depositing Storage energy straight back into Storage. */
+    fromStorage?: boolean;
   }
 }

@@ -112,14 +112,39 @@ export function designHaulerBody(energyBudget: number, roadsReady = false): Body
 
 /**
  * Designs a specialized consumer (`worker` = upgrader/builder) fed by containers & haulers.
- * Because workers barely walk once containers exist, we bias budget toward `WORK` parts:
- * at 550e -> `[3xWORK, 2xCARRY, 3xMOVE]` (3 e/t upgrading, 15/t building, 100 carry).
+ * Scales cleanly from RCL 2 (550e) through RCL 4 (1,300e) and RCL 5 (1,800e) with high WORK density
+ * so fewer creeps drain the room's full surplus at lower CPU cost.
  */
 export function designSpecialistWorkerBody(energyBudget: number): BodySpec | undefined {
   if (energyBudget < 350) return designGeneralistBody(energyBudget);
 
-  // Build `[WORK, WORK, CARRY, MOVE, MOVE]` (350e) + extra `[WORK, CARRY, MOVE]` (200e) segments
-  // up to 800e (RCL 3).
+  if (energyBudget >= 1300) {
+    // RCL 4-5 powerhouse: 8 WORK (8 e/t upgrade / 40 build/t), 4 CARRY (200e), 6 MOVE = 1,300e
+    return {
+      parts: [
+        "work", "work", "work", "work", "work", "work", "work", "work",
+        "carry", "carry", "carry", "carry",
+        "move", "move", "move", "move", "move", "move",
+      ],
+      cost: 1300,
+      workParts: 8,
+      carryParts: 4,
+      moveParts: 6,
+    };
+  }
+  if (energyBudget >= 1050) {
+    return {
+      parts: [
+        "work", "work", "work", "work", "work", "work",
+        "carry", "carry", "carry", "carry",
+        "move", "move", "move", "move", "move",
+      ],
+      cost: 1050,
+      workParts: 6,
+      carryParts: 4,
+      moveParts: 5,
+    };
+  }
   if (energyBudget >= 750) {
     return {
       parts: ["work", "work", "work", "work", "carry", "carry", "carry", "move", "move", "move", "move"],
@@ -322,8 +347,15 @@ export function runSpawner(
 
   let targetWorkers: number;
   if (allSpecialized) {
+    const storageEnergy = buffers.storage?.store.getUsedCapacity(RESOURCE_ENERGY);
     const surplusEnergyPerTick = specializedSources.length * SOURCE_ENERGY_PER_TICK * 0.85;
-    targetWorkers = Math.max(2, Math.min(4, Math.ceil(surplusEnergyPerTick / workerBody.workParts)));
+    let base = Math.max(2, Math.min(4, Math.ceil(surplusEnergyPerTick / workerBody.workParts)));
+    // Macro inventory feedback: spend down large Storage surplus faster, or conserve if low.
+    if (storageEnergy !== undefined) {
+      if (storageEnergy > 50_000) base = Math.min(4, base + 1);
+      else if (storageEnergy < 5_000 && room.find(FIND_MY_CONSTRUCTION_SITES).length === 0) base = Math.min(base, 2);
+    }
+    targetWorkers = base;
   } else {
     const unspecialized = survey.sources.filter((s) => !buffers.sourceContainers.has(s.id));
     const genCount = unspecialized.length > 0 ? computeTargetWorkers(unspecialized, workerBody) : 0;

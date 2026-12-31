@@ -63,6 +63,7 @@ export function runHaulers(room: Room, buffers: RoomBuffers, haulers: Creep[], w
     if (state === "deliver" && creep.store.getUsedCapacity(RESOURCE_ENERGY) === 0) {
       creep.memory.state = "pickup";
       delete creep.memory.pickupTargetId;
+      delete creep.memory.fromStorage;
     } else if (state === "pickup" && creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) {
       creep.memory.state = "deliver";
       delete creep.memory.pickupTargetId;
@@ -102,7 +103,7 @@ function runPickup(
   }
 
   if (!creep.memory.pickupTargetId) {
-    const options: PickupOption<Id<StructureContainer | Resource>>[] = [];
+    const options: PickupOption<Id<StructureContainer | StructureStorage | Resource>>[] = [];
 
     for (const r of room.find(FIND_DROPPED_RESOURCES)) {
       if (r.resourceType !== RESOURCE_ENERGY || r.amount < 50) continue;
@@ -127,10 +128,31 @@ function runPickup(
       });
     }
 
-    // If every source is fully claimed, fall back to ignoring claims so haulers stay productive.
-    const chosen =
+    // If every source is fully claimed, fall back to ignoring claims; if sources are dry and
+    // Storage has reserves + a downstream sink needs energy, pull from Storage (hub-and-spoke!).
+    let chosen =
       selectBestPickup(options) ??
       selectBestPickup(options.map((o) => ({ ...o, claimed: 0 })));
+
+    if (!chosen && buffers.storage && buffers.storage.store.getUsedCapacity(RESOURCE_ENERGY) >= 200) {
+      const needsEnergy =
+        room.energyAvailable < room.energyCapacityAvailable ||
+        (buffers.controllerContainer && buffers.controllerContainer.store.getUsedCapacity(RESOURCE_ENERGY) < 1200) ||
+        room.find(FIND_MY_STRUCTURES, {
+          filter: (s): s is StructureTower =>
+            s.structureType === STRUCTURE_TOWER && s.store.getFreeCapacity(RESOURCE_ENERGY) >= 250,
+        }).length > 0;
+
+      if (needsEnergy) {
+        chosen = {
+          id: buffers.storage.id,
+          energy: buffers.storage.store.getUsedCapacity(RESOURCE_ENERGY),
+          claimed: 0,
+          range: creep.pos.getRangeTo(buffers.storage),
+          isDrop: false,
+        };
+      }
+    }
 
     if (chosen) {
       creep.memory.pickupTargetId = chosen.id;
@@ -143,6 +165,7 @@ function runPickup(
     if (target) {
       const res = "amount" in target ? creep.pickup(target) : creep.withdraw(target, RESOURCE_ENERGY);
       if (res === OK) {
+        creep.memory.fromStorage = buffers.storage !== undefined && target.id === buffers.storage.id;
         delete creep.memory.pickupTargetId;
         return { activity: "work", energyHarvested: 0 };
       }
@@ -187,13 +210,25 @@ function runDeliver(
     if (target) return transferOrMove(creep, target);
   }
 
-  // 3. Controller Container buffer
+  // 3. Controller Container buffer (prioritize keeping upgraders fed)
   const cc = buffers.controllerContainer;
+  if (cc && cc.store.getFreeCapacity(RESOURCE_ENERGY) >= 200) {
+    return transferOrMove(creep, cc);
+  }
+
+  // 4. Central Storage warehouse (absorbs all surplus so 0 energy decays on the floor!).
+  //    Guard: never dump energy we just withdrew from Storage straight back into Storage.
+  const storage = buffers.storage;
+  if (!creep.memory.fromStorage && storage && storage.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
+    return transferOrMove(creep, storage);
+  }
+
+  // Top off Controller Container's last <200 free capacity if Storage isn't built yet
   if (cc && cc.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
     return transferOrMove(creep, cc);
   }
 
-  // 4. Direct handoff to a worker with free capacity (keeps builders/upgraders fed before CC is built)
+  // 5. Direct handoff to a worker with free capacity (before Storage/CC are built)
   const hungryWorkers = workers.filter(
     (w) => !w.spawning && w.store.getFreeCapacity(RESOURCE_ENERGY) >= 25,
   );

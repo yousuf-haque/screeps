@@ -13,9 +13,13 @@ export interface SourceContainerPlan extends GridPoint {
 export interface RoomPlan {
   sourceContainers: SourceContainerPlan[];
   controllerContainer?: GridPoint;
-  /** Central RCL 3 Tower near Spawn (defense + zero-commute container maintenance). */
+  /** Central RCL 3 Tower near Spawn (defense + zero-commute maintenance). */
   tower?: GridPoint;
-  /** Up to 10 checkerboard extension slots for RCL 2-3, sorted nearest/most open first. */
+  /** Second Tower unlocked at RCL 5. */
+  tower2?: GridPoint;
+  /** Central RCL 4 Storage warehouse (1M energy hub-and-spoke buffer). */
+  storage?: GridPoint;
+  /** Up to 30 checkerboard extension slots for RCL 2-5, sorted nearest/most open first. */
   extensions: GridPoint[];
   /** Shared trunk highways computed via Rust/WASM Weighted Dijkstra (avoids swamps, merges legs). */
   roads: GridPoint[];
@@ -31,7 +35,8 @@ export interface RoomPlanInput {
   distanceTransform: Uint8Array;
 }
 
-const PLAN_MAX_EXTENSIONS = 10;
+const PLAN_INITIAL_EXTENSIONS = 10;
+const PLAN_MAX_EXTENSIONS = 30;
 const PLACE_INTERVAL_TICKS = 20;
 
 const planCache = new Map<string, RoomPlan>();
@@ -161,16 +166,18 @@ export function computeRoomPlan(input: RoomPlanInput): RoomPlan {
     }
 
     candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
-    for (const c of candidates.slice(0, PLAN_MAX_EXTENSIONS)) {
+    // Reserve the first 10 extensions first so existing RCL 2-3 coordinates stay 100% stable.
+    for (const c of candidates.slice(0, PLAN_INITIAL_EXTENSIONS)) {
       extensions.push({ x: c.x, y: c.y });
       reserved.add(keyOf(c.x, c.y));
     }
   }
 
-  // 4. RCL 3 Tower: close to Spawn for fast hauler refills, in open terrain, on the same checkerboard
-  let tower: GridPoint | undefined;
-  if (spawnPos) {
+  // Helper to pick the next best unreserved checkerboard tile near Spawn.
+  const pickNextCoreTile = (maxRange: number): GridPoint | undefined => {
+    if (!spawnPos) return undefined;
     const parity = (spawnPos.x + spawnPos.y) % 2;
+    let best: GridPoint | undefined;
     let bestScore = Infinity;
     for (let y = 2; y < ROOM_SIZE - 2; y++) {
       for (let x = 2; x < ROOM_SIZE - 2; x++) {
@@ -178,31 +185,69 @@ export function computeRoomPlan(input: RoomPlanInput): RoomPlan {
         const idx = keyOf(x, y);
         if (reserved.has(idx)) continue;
         const dSpawn = spawnDistGrid[idx];
-        if (dSpawn < 2 || dSpawn > 8 || dSpawn >= UNREACHABLE) continue;
+        if (dSpawn < 2 || dSpawn > maxRange || dSpawn >= UNREACHABLE) continue;
+        const pos = { x, y };
+        if (sources.some((s) => chebyshev(pos, s) <= 2)) continue;
+        if (controllerPos && chebyshev(pos, controllerPos) <= 2) continue;
         const dt = distanceTransform[idx];
         const score = dSpawn * 2 - Math.min(dt, 6) * 0.8 + ((terrain[idx] & 2) !== 0 ? 3 : 0);
         if (score < bestScore) {
           bestScore = score;
-          tower = { x, y };
+          best = pos;
         }
       }
     }
-    if (tower) reserved.add(keyOf(tower.x, tower.y));
+    if (best) reserved.add(keyOf(best.x, best.y));
+    return best;
+  };
+
+  // 4. RCL 3 Tower 1, RCL 4 Storage, RCL 5 Tower 2
+  const tower = pickNextCoreTile(8);
+  const storage = pickNextCoreTile(8);
+  const tower2 = pickNextCoreTile(10);
+
+  // 5. Remaining RCL 4-5 Extensions (11..30) on the same walkable checkerboard
+  if (spawnPos) {
+    const parity = (spawnPos.x + spawnPos.y) % 2;
+    const extra: { x: number; y: number; score: number }[] = [];
+    for (let y = 2; y < ROOM_SIZE - 2; y++) {
+      for (let x = 2; x < ROOM_SIZE - 2; x++) {
+        if ((x + y) % 2 !== parity || !isBuildable(terrain, x, y)) continue;
+        const idx = keyOf(x, y);
+        if (reserved.has(idx)) continue;
+        const dSpawn = spawnDistGrid[idx];
+        if (dSpawn < 2 || dSpawn > 18 || dSpawn >= UNREACHABLE) continue;
+        const pos = { x, y };
+        if (sources.some((s) => chebyshev(pos, s) <= 2)) continue;
+        if (controllerPos && chebyshev(pos, controllerPos) <= 2) continue;
+        const dt = distanceTransform[idx];
+        const score = dSpawn * 2 - Math.min(dt, 6) * 0.75 + ((terrain[idx] & 2) !== 0 ? 3 : 0);
+        extra.push({ x, y, score });
+      }
+    }
+    extra.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+    for (const c of extra.slice(0, PLAN_MAX_EXTENSIONS - extensions.length)) {
+      extensions.push({ x: c.x, y: c.y });
+      reserved.add(keyOf(c.x, c.y));
+    }
   }
 
-  // 5. Weighted Dijkstra Road Network: connect Spawn <-> Source Containers <-> Controller Container.
-  //    Updating `roadMask` after each leg makes later paths prefer existing planned roads (cost 1 vs 2),
-  //    naturally merging overlapping routes into shared trunk highways!
+  // 6. Weighted Dijkstra Road Network: connect Hub (Spawn/Storage) <-> Source Containers <-> Controller Container.
   const roadMask = new Uint8Array(ROOM_SIZE * ROOM_SIZE);
-  // Treat immovable structures (extensions, tower, spawn, controller, sources) as walls for road routing.
   const roadTerrain = new Uint8Array(terrain);
   for (const ext of extensions) roadTerrain[keyOf(ext.x, ext.y)] = 1;
   if (tower) roadTerrain[keyOf(tower.x, tower.y)] = 1;
+  if (tower2) roadTerrain[keyOf(tower2.x, tower2.y)] = 1;
+  if (storage) roadTerrain[keyOf(storage.x, storage.y)] = 1;
 
   const roadLegs: [GridPoint, GridPoint][] = [];
+  const hub = storage ?? spawnPos;
   if (spawnPos) {
     for (const sc of sourceContainers) roadLegs.push([spawnPos, sc]);
     if (controllerContainer) roadLegs.push([spawnPos, controllerContainer]);
+  }
+  if (hub && spawnPos && (hub.x !== spawnPos.x || hub.y !== spawnPos.y)) {
+    roadLegs.push([spawnPos, hub]);
   }
   if (controllerContainer) {
     for (const sc of sourceContainers) roadLegs.push([sc, controllerContainer]);
@@ -217,14 +262,13 @@ export function computeRoomPlan(input: RoomPlanInput): RoomPlan {
       const ry = packed[i + 1];
       const idx = keyOf(rx, ry);
       roadMask[idx] = 1;
-      // Don't place roads on Spawn, Controller, Sources, Extensions, or Tower (roads under Containers are okay or skipped).
       if (reserved.has(idx) || roadSeen.has(idx)) continue;
       roadSeen.add(idx);
       roads.push({ x: rx, y: ry });
     }
   }
 
-  return { sourceContainers, controllerContainer, tower, extensions, roads };
+  return { sourceContainers, controllerContainer, tower, tower2, storage, extensions, roads };
 }
 
 /** Heap-cached room plan computed once per global reset. */
@@ -272,16 +316,19 @@ export function ensureConstructionSites(room: Room, plan: RoomPlan): void {
   const maxExtensions = CONTROLLER_STRUCTURES[STRUCTURE_EXTENSION][rcl] ?? 0;
   const extTargets = plan.extensions.slice(0, maxExtensions);
 
-  // Stage 1: Place Extensions up to RCL cap
+  // Stage 1: Place first 5 Extensions (RCL 2 fast capacity boost -> 550e)
   let builtExtensions = 0;
-  for (const pos of extTargets) {
+  let activeExtSites = room.find(FIND_MY_CONSTRUCTION_SITES, {
+    filter: (s) => s.structureType === STRUCTURE_EXTENSION,
+  }).length;
+  for (const pos of extTargets.slice(0, 5)) {
     const built = room.lookForAt(LOOK_STRUCTURES, pos.x, pos.y).some((s) => s.structureType === STRUCTURE_EXTENSION);
     if (built) {
       builtExtensions++;
       continue;
     }
     if (!hasStructureOrSite(room, pos.x, pos.y, STRUCTURE_EXTENSION)) {
-      room.createConstructionSite(pos.x, pos.y, STRUCTURE_EXTENSION);
+      if (room.createConstructionSite(pos.x, pos.y, STRUCTURE_EXTENSION) === OK) activeExtSites++;
     }
   }
 
@@ -315,7 +362,7 @@ export function ensureConstructionSites(room: Room, plan: RoomPlan): void {
     }
   }
 
-  // Stage 4 (RCL 3+): Tower (defense + zero-commute remote container maintenance)
+  // Stage 4 (RCL 3+): Tower 1 (and Tower 2 at RCL 5+)
   if (rcl >= 3 && plan.tower) {
     const t = plan.tower;
     const towerBuilt = room.lookForAt(LOOK_STRUCTURES, t.x, t.y).some((s) => s.structureType === STRUCTURE_TOWER);
@@ -325,9 +372,34 @@ export function ensureConstructionSites(room: Room, plan: RoomPlan): void {
       }
       return;
     }
+  }
+  if (rcl >= 5 && plan.tower2) {
+    const t2 = plan.tower2;
+    if (!hasStructureOrSite(room, t2.x, t2.y, STRUCTURE_TOWER)) {
+      room.createConstructionSite(t2.x, t2.y, STRUCTURE_TOWER);
+    }
+  }
 
-    // Stage 5 (RCL 3+ once Tower is online): pave Weighted Dijkstra highways in batches of 5 sites
-    // so workers finish roads cleanly without cluttering the room with 60 simultaneous sites.
+  // Stage 5 (RCL 4+): Storage (1M hub warehouse) + remaining Extensions (batched 5 sites at a time)
+  if (rcl >= 4 && plan.storage && !room.storage) {
+    const st = plan.storage;
+    if (!hasStructureOrSite(room, st.x, st.y, STRUCTURE_STORAGE)) {
+      room.createConstructionSite(st.x, st.y, STRUCTURE_STORAGE);
+    }
+  }
+
+  let extBudget = Math.max(0, 5 - activeExtSites);
+  for (const pos of extTargets.slice(5)) {
+    if (extBudget <= 0) break;
+    if (!hasStructureOrSite(room, pos.x, pos.y, STRUCTURE_EXTENSION)) {
+      if (room.createConstructionSite(pos.x, pos.y, STRUCTURE_EXTENSION) === OK) {
+        extBudget--;
+      }
+    }
+  }
+
+  // Stage 6 (RCL 3+ once Tower 1 is up, and Storage is built if RCL >= 4): pave Weighted Dijkstra highways
+  if (rcl >= 3 && (rcl < 4 || room.storage)) {
     const activeRoadSites = room.find(FIND_MY_CONSTRUCTION_SITES, {
       filter: (s) => s.structureType === STRUCTURE_ROAD,
     }).length;
@@ -381,13 +453,22 @@ export function drawPlanBlueprints(room: Room, plan: RoomPlan): void {
       strokeWidth: 0.07,
     });
   }
-  if (plan.tower) {
-    v.circle(plan.tower.x, plan.tower.y, {
+  for (const t of [plan.tower, plan.tower2]) {
+    if (!t) continue;
+    v.circle(t.x, t.y, {
       radius: 0.38,
       fill: "transparent",
       stroke: "#f43f5e",
       opacity: 0.65,
       strokeWidth: 0.08,
+    });
+  }
+  if (plan.storage) {
+    v.rect(plan.storage.x - 0.38, plan.storage.y - 0.38, 0.76, 0.76, {
+      fill: "transparent",
+      stroke: "#10b981",
+      opacity: 0.7,
+      strokeWidth: 0.09,
     });
   }
 }

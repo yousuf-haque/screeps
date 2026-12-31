@@ -103,6 +103,11 @@ describe("Milestone 2 specialized roles & transport economics", () => {
     expect(worker550.workParts).toBe(3);
     expect(worker550.carryParts).toBe(2);
     expect(worker550.cost).toBe(550);
+
+    // RCL 4 (1,300e) scales up to 8-WORK powerhouse upgraders
+    const worker1300 = designSpecialistWorkerBody(1300)!;
+    expect(worker1300.workParts).toBe(8);
+    expect(worker1300.cost).toBe(1300);
   });
 
   it("sizes hauler carry parts from true controller-weighted distance and computes miner lead time", () => {

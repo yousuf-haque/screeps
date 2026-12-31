@@ -135,15 +135,17 @@ export function findBestDemand(
   }
 
   for (const site of room.find(FIND_MY_CONSTRUCTION_SITES)) {
-    // Prioritize Tower (defense + zero-commute repair) -> Extensions -> Containers -> other sites.
+    // Prioritize Tower -> Storage (1M hub buffer) -> Extensions -> Containers -> Roads/other.
     const typeBias =
       site.structureType === STRUCTURE_TOWER
         ? -60
-        : site.structureType === STRUCTURE_EXTENSION
-          ? -40
-          : site.structureType === STRUCTURE_CONTAINER
-            ? -20
-            : 0;
+        : site.structureType === STRUCTURE_STORAGE
+          ? -55
+          : site.structureType === STRUCTURE_EXTENSION
+            ? -40
+            : site.structureType === STRUCTURE_CONTAINER
+              ? -20
+              : 0;
     candidates.push({
       kind: "build",
       distance: creep.pos.getRangeTo(site) + typeBias,

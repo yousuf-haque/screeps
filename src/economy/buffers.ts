@@ -5,6 +5,8 @@ export interface RoomBuffers {
   sourceContainers: Map<Id<Source>, StructureContainer>;
   /** Built container near the Room Controller for upgraders/builders. */
   controllerContainer?: StructureContainer;
+  /** Central RCL 4+ Storage warehouse (1,000,000 capacity). */
+  storage?: StructureStorage;
   /** All built containers in the room (used for decay maintenance). */
   allContainers: StructureContainer[];
 }
@@ -32,5 +34,5 @@ export function findRoomBuffers(room: Room, plan: RoomPlan): RoomBuffers {
     controllerContainer = allContainers.find((c) => !usedIds.has(c.id) && c.pos.x === x && c.pos.y === y);
   }
 
-  return { sourceContainers, controllerContainer, allContainers };
+  return { sourceContainers, controllerContainer, storage: room.storage, allContainers };
 }

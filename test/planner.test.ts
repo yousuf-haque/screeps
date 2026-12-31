@@ -55,8 +55,8 @@ describe("Automated RCL 2-3 room planner on live shard3/E57S45 terrain", () => {
     expect(ccRange).toBeLessThanOrEqual(3);
     expect(terrain[cc.y * ROOM_SIZE + cc.x] & 1).toBe(0);
 
-    // 10 walkable checkerboard extensions with zero overlap
-    expect(plan.extensions).toHaveLength(10);
+    // 30 walkable checkerboard extensions (RCL 2-5) with zero overlap
+    expect(plan.extensions).toHaveLength(30);
     const parity = (data.spawn.x + data.spawn.y) % 2;
     const occupied = new Set<string>([
       `${data.spawn.x},${data.spawn.y}`,
@@ -73,13 +73,16 @@ describe("Automated RCL 2-3 room planner on live shard3/E57S45 terrain", () => {
       occupied.add(key);
     }
 
-    // RCL 3 Tower placed near Spawn on the same walkable checkerboard without overlap
-    expect(plan.tower).toBeDefined();
-    const t = plan.tower!;
-    expect((t.x + t.y) % 2).toBe(parity);
-    expect(terrain[t.y * ROOM_SIZE + t.x] & 1).toBe(0);
-    expect(occupied.has(`${t.x},${t.y}`)).toBe(false);
-    occupied.add(`${t.x},${t.y}`);
+    // RCL 3 Tower 1, RCL 4 Storage, and RCL 5 Tower 2 placed cleanly on the same checkerboard
+    for (const structure of [plan.tower, plan.storage, plan.tower2]) {
+      expect(structure).toBeDefined();
+      const s = structure!;
+      expect((s.x + s.y) % 2).toBe(parity);
+      expect(terrain[s.y * ROOM_SIZE + s.x] & 1).toBe(0);
+      const key = `${s.x},${s.y}`;
+      expect(occupied.has(key)).toBe(false);
+      occupied.add(key);
+    }
 
     // Weighted Dijkstra road network connects Spawn, Sources, and Controller without colliding with buildings
     expect(plan.roads.length).toBeGreaterThan(25);

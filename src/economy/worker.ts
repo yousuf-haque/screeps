@@ -93,21 +93,36 @@ export function runWorkers(
 }
 
 function runAcquireEnergy(room: Room, buffers: RoomBuffers, creep: Creep, haulerCount: number): CreepActivityReport {
-  // 1. Prefer the Controller Container buffer (zero commute for upgraders!).
+  const hasSites = room.find(FIND_MY_CONSTRUCTION_SITES).length > 0;
+  const storage = buffers.storage;
   const cc = buffers.controllerContainer;
+
+  // 1. If actively building near the base and Storage has energy, withdraw from the closer of Storage / CC.
+  if (hasSites && storage && storage.store.getUsedCapacity(RESOURCE_ENERGY) >= 200) {
+    if (!cc || creep.pos.getRangeTo(storage) <= creep.pos.getRangeTo(cc)) {
+      return withdrawOrMove(creep, storage);
+    }
+  }
+
+  // 2. Prefer the Controller Container buffer (zero commute for upgraders!).
   if (cc) {
     if (cc.store.getUsedCapacity(RESOURCE_ENERGY) >= 50) {
       return withdrawOrMove(creep, cc);
     }
     // When haulers are actively feeding the Controller Container, wait beside it instead of
     // starting a 74-tick round-trip walk to a Source Container!
-    if (haulerCount > 0 && !creep.memory.repairTargetId && room.find(FIND_MY_CONSTRUCTION_SITES).length === 0) {
+    if (haulerCount > 0 && !creep.memory.repairTargetId && !hasSites) {
       if (!creep.pos.isNearTo(cc)) {
         creep.moveTo(cc, { reusePath: 5, visualizePathStyle: { stroke: "#f59e0b", opacity: 0.25 } });
         return { activity: "travel", energyHarvested: 0 };
       }
       return { activity: "idle", energyHarvested: 0 };
     }
+  }
+
+  // 3. Withdraw from Storage if available (hub-and-spoke buffer).
+  if (storage && storage.store.getUsedCapacity(RESOURCE_ENERGY) >= 200) {
+    return withdrawOrMove(creep, storage);
   }
 
   // 2. Otherwise withdraw from the nearest stocked Source Container.
@@ -153,7 +168,7 @@ function runAcquireEnergy(room: Room, buffers: RoomBuffers, creep: Creep, hauler
   return { activity: "idle", energyHarvested: 0 };
 }
 
-function withdrawOrMove(creep: Creep, container: StructureContainer): CreepActivityReport {
+function withdrawOrMove(creep: Creep, container: StructureContainer | StructureStorage): CreepActivityReport {
   const res = creep.withdraw(container, RESOURCE_ENERGY);
   if (res === OK) return { activity: "work", energyHarvested: 0 };
   if (res === ERR_NOT_IN_RANGE) {
