@@ -14,5 +14,6 @@ declare global {
     sourceId?: Id<Source>;
     containerPos?: { x: number; y: number };
     repairTargetId?: Id<StructureContainer>;
+    pickupTargetId?: Id<StructureContainer | Resource>;
   }
 }

@@ -1,15 +1,60 @@
 import type { CreepActivityReport } from "../types";
 import type { RoomBuffers } from "./buffers";
 
+export interface PickupOption<T = string> {
+  id: T;
+  /** Energy currently sitting at this pickup point. */
+  energy: number;
+  /** Energy already claimed by other haulers heading to this pickup point. */
+  claimed: number;
+  /** Range from the hauler to this pickup point. */
+  range: number;
+  /** Slight preference for decaying dropped piles over stable containers. */
+  isDrop: boolean;
+}
+
+/**
+ * Pure selector for hauler pickup reservation:
+ * Scores each source by *unclaimed* available energy minus a distance penalty so multiple empty
+ * haulers spread cleanly across sources instead of double-booking the same container.
+ */
+export function selectBestPickup<T>(options: readonly PickupOption<T>[]): PickupOption<T> | undefined {
+  let best: PickupOption<T> | undefined;
+  let bestScore = -Infinity;
+
+  for (const opt of options) {
+    const unclaimed = opt.energy - opt.claimed;
+    if (unclaimed < 50) continue;
+    const dropBonus = opt.isDrop ? 150 : 0;
+    const score = unclaimed + dropBonus - opt.range * 10;
+    if (score > bestScore) {
+      bestScore = score;
+      best = opt;
+    }
+  }
+  return best;
+}
+
 /**
  * Dedicated Logistics (`hauler` — pure CARRY + MOVE, zero WORK parts):
- * Pulls energy from the fullest Source Container (or dropped energy pile) and delivers to:
+ * Pulls energy from unclaimed dropped piles / Source Containers and delivers to:
  *   1. Spawn / Extensions needing energy (`refill`)
- *   2. Controller Container buffer
- *   3. Nearby workers with free carry capacity (smooth handoff before Controller Container finishes)
+ *   2. Towers below 75% energy
+ *   3. Controller Container buffer
+ *   4. Nearby workers with free carry capacity (smooth handoff before Controller Container finishes)
  */
 export function runHaulers(room: Room, buffers: RoomBuffers, haulers: Creep[], workers: Creep[]): CreepActivityReport[] {
   const reports: CreepActivityReport[] = [];
+
+  // Track how much energy is already claimed at each pickup target across all haulers this tick.
+  const claimedByTarget = new Map<string, number>();
+  for (const h of haulers) {
+    if (h.spawning) continue;
+    if (h.memory.state !== "deliver" && h.memory.pickupTargetId) {
+      const cap = h.store.getFreeCapacity(RESOURCE_ENERGY);
+      claimedByTarget.set(h.memory.pickupTargetId, (claimedByTarget.get(h.memory.pickupTargetId) ?? 0) + cap);
+    }
+  }
 
   for (const creep of haulers) {
     if (creep.spawning) continue;
@@ -17,59 +62,98 @@ export function runHaulers(room: Room, buffers: RoomBuffers, haulers: Creep[], w
     const state = creep.memory.state === "deliver" ? "deliver" : "pickup";
     if (state === "deliver" && creep.store.getUsedCapacity(RESOURCE_ENERGY) === 0) {
       creep.memory.state = "pickup";
+      delete creep.memory.pickupTargetId;
     } else if (state === "pickup" && creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) {
       creep.memory.state = "deliver";
+      delete creep.memory.pickupTargetId;
     }
 
     if (creep.memory.state === "deliver") {
       reports.push(runDeliver(room, buffers, creep, workers));
     } else {
-      reports.push(runPickup(room, buffers, creep));
+      reports.push(runPickup(room, buffers, creep, claimedByTarget));
     }
   }
 
   return reports;
 }
 
-function runPickup(room: Room, buffers: RoomBuffers, creep: Creep): CreepActivityReport {
-  // 1. Pick up significant dropped energy piles first so they don't decay (1 e/t).
-  const drops = room.find(FIND_DROPPED_RESOURCES, {
-    filter: (r) => r.resourceType === RESOURCE_ENERGY && r.amount >= 50,
-  });
-  if (drops.length > 0) {
-    drops.sort((a, b) => b.amount - a.amount);
-    const pile = drops[0];
-    const res = creep.pickup(pile);
-    if (res === OK) return { activity: "work", energyHarvested: 0 };
-    if (res === ERR_NOT_IN_RANGE) {
-      creep.moveTo(pile, { reusePath: 5, visualizePathStyle: { stroke: "#10b981", opacity: 0.25 } });
-      return { activity: "travel", energyHarvested: 0 };
+function runPickup(
+  room: Room,
+  buffers: RoomBuffers,
+  creep: Creep,
+  claimedByTarget: Map<string, number>,
+): CreepActivityReport {
+  const freeCap = creep.store.getFreeCapacity(RESOURCE_ENERGY);
+
+  // Check if our previously reserved target still has enough energy; if so, stay locked to it.
+  if (creep.memory.pickupTargetId) {
+    const existing = Game.getObjectById(creep.memory.pickupTargetId);
+    const stillValid =
+      existing &&
+      ("amount" in existing
+        ? existing.amount >= 50
+        : existing.store.getUsedCapacity(RESOURCE_ENERGY) >= 50);
+    if (!stillValid) {
+      const prevId = creep.memory.pickupTargetId;
+      claimedByTarget.set(prevId, Math.max(0, (claimedByTarget.get(prevId) ?? 0) - freeCap));
+      delete creep.memory.pickupTargetId;
     }
   }
 
-  // 2. Pull from the fullest source container (weighted lightly by distance to prevent ping-pong).
-  let bestContainer: StructureContainer | undefined;
-  let bestScore = -Infinity;
-  for (const container of buffers.sourceContainers.values()) {
-    const energy = container.store.getUsedCapacity(RESOURCE_ENERGY);
-    if (energy < 50) continue;
-    const score = energy - creep.pos.getRangeTo(container) * 10;
-    if (score > bestScore) {
-      bestScore = score;
-      bestContainer = container;
+  if (!creep.memory.pickupTargetId) {
+    const options: PickupOption<Id<StructureContainer | Resource>>[] = [];
+
+    for (const r of room.find(FIND_DROPPED_RESOURCES)) {
+      if (r.resourceType !== RESOURCE_ENERGY || r.amount < 50) continue;
+      options.push({
+        id: r.id,
+        energy: r.amount,
+        claimed: claimedByTarget.get(r.id) ?? 0,
+        range: creep.pos.getRangeTo(r),
+        isDrop: true,
+      });
+    }
+
+    for (const c of buffers.sourceContainers.values()) {
+      const energy = c.store.getUsedCapacity(RESOURCE_ENERGY);
+      if (energy < 50) continue;
+      options.push({
+        id: c.id,
+        energy,
+        claimed: claimedByTarget.get(c.id) ?? 0,
+        range: creep.pos.getRangeTo(c),
+        isDrop: false,
+      });
+    }
+
+    // If every source is fully claimed, fall back to ignoring claims so haulers stay productive.
+    const chosen =
+      selectBestPickup(options) ??
+      selectBestPickup(options.map((o) => ({ ...o, claimed: 0 })));
+
+    if (chosen) {
+      creep.memory.pickupTargetId = chosen.id;
+      claimedByTarget.set(chosen.id, (claimedByTarget.get(chosen.id) ?? 0) + freeCap);
     }
   }
 
-  if (bestContainer) {
-    const res = creep.withdraw(bestContainer, RESOURCE_ENERGY);
-    if (res === OK) return { activity: "work", energyHarvested: 0 };
-    if (res === ERR_NOT_IN_RANGE) {
-      creep.moveTo(bestContainer, { reusePath: 5, visualizePathStyle: { stroke: "#10b981", opacity: 0.25 } });
-      return { activity: "travel", energyHarvested: 0 };
+  if (creep.memory.pickupTargetId) {
+    const target = Game.getObjectById(creep.memory.pickupTargetId);
+    if (target) {
+      const res = "amount" in target ? creep.pickup(target) : creep.withdraw(target, RESOURCE_ENERGY);
+      if (res === OK) {
+        delete creep.memory.pickupTargetId;
+        return { activity: "work", energyHarvested: 0 };
+      }
+      if (res === ERR_NOT_IN_RANGE) {
+        creep.moveTo(target, { reusePath: 5, visualizePathStyle: { stroke: "#10b981", opacity: 0.25 } });
+        return { activity: "travel", energyHarvested: 0 };
+      }
     }
+    delete creep.memory.pickupTargetId;
   }
 
-  // If carrying partial energy while sources are low, go deliver what we have.
   if (creep.store.getUsedCapacity(RESOURCE_ENERGY) > 0) {
     creep.memory.state = "deliver";
   }
@@ -109,7 +193,7 @@ function runDeliver(
     return transferOrMove(creep, cc);
   }
 
-  // 3. Direct handoff to a worker with free capacity (keeps builders/upgraders fed before CC is built)
+  // 4. Direct handoff to a worker with free capacity (keeps builders/upgraders fed before CC is built)
   const hungryWorkers = workers.filter(
     (w) => !w.spawning && w.store.getFreeCapacity(RESOURCE_ENERGY) >= 25,
   );

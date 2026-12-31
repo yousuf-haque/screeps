@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { needsContainerRepair, selectDemand } from "../src/economy/demands";
+import { selectBestPickup } from "../src/economy/hauler";
 import {
   computeNeededHaulerCarry,
   computeTargetWorkers,
@@ -98,18 +99,28 @@ describe("Milestone 2 specialized roles & transport economics", () => {
     expect(worker550.cost).toBe(550);
   });
 
-  it("sizes hauler carry parts from round-trip distance and computes miner replacement lead time", () => {
-    // E57S45 sources: S1 (13 sp / 28 ct -> 21 avg), S2 (20 sp / 37 ct -> 29 avg)
+  it("sizes hauler carry parts from true controller-weighted distance and computes miner lead time", () => {
+    // E57S45 sources: S1 (13 sp / 28 ct -> ~26 eff), S2 (20 sp / 37 ct -> ~34 eff)
     const carry = computeNeededHaulerCarry([
       { distToSpawn: 13, distToController: 28 },
       { distToSpawn: 20, distToController: 37 },
     ]);
-    expect(carry).toBeGreaterThanOrEqual(20);
-    expect(carry).toBeLessThanOrEqual(24);
+    // Exceeds the 26 CARRY physical minimum so transport never starves upgraders
+    expect(carry).toBeGreaterThanOrEqual(28);
+    expect(carry).toBeLessThanOrEqual(40);
 
     const miner550 = designMinerBody(550)!;
     // 6 parts * 3 = 18 spawn ticks + 20 tiles * 5 ticks/tile + 5 safety = 123 ticks
     expect(minerReplacementLeadTime(miner550, 20)).toBe(123);
+  });
+
+  it("spreads haulers across containers via pickup reservations instead of double-booking", () => {
+    // Both containers have 400 energy; Hauler 1 already claimed 400 from src1.
+    const chosen = selectBestPickup([
+      { id: "src1", energy: 400, claimed: 400, range: 5, isDrop: false },
+      { id: "src2", energy: 400, claimed: 0, range: 15, isDrop: false },
+    ]);
+    expect(chosen?.id).toBe("src2");
   });
 
   it("enforces Schmitt-trigger hysteresis (50% start -> 95% stop) to prevent repair chattering", () => {

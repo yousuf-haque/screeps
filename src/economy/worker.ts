@@ -78,7 +78,7 @@ export function runWorkers(
     }
 
     if (creep.memory.state === "harvest") {
-      reports.push(runAcquireEnergy(room, buffers, creep));
+      reports.push(runAcquireEnergy(room, buffers, creep, haulerCount));
     } else {
       const canRepair = !hasTowerMaintenance && (!activeRepairOwner || activeRepairOwner === creep.name);
       const result = runWorkState(room, buffers, creep, haulerCount, canRepair);
@@ -92,11 +92,22 @@ export function runWorkers(
   return reports;
 }
 
-function runAcquireEnergy(room: Room, buffers: RoomBuffers, creep: Creep): CreepActivityReport {
+function runAcquireEnergy(room: Room, buffers: RoomBuffers, creep: Creep, haulerCount: number): CreepActivityReport {
   // 1. Prefer the Controller Container buffer (zero commute for upgraders!).
   const cc = buffers.controllerContainer;
-  if (cc && cc.store.getUsedCapacity(RESOURCE_ENERGY) >= 50) {
-    return withdrawOrMove(creep, cc);
+  if (cc) {
+    if (cc.store.getUsedCapacity(RESOURCE_ENERGY) >= 50) {
+      return withdrawOrMove(creep, cc);
+    }
+    // When haulers are actively feeding the Controller Container, wait beside it instead of
+    // starting a 74-tick round-trip walk to a Source Container!
+    if (haulerCount > 0 && !creep.memory.repairTargetId && room.find(FIND_MY_CONSTRUCTION_SITES).length === 0) {
+      if (!creep.pos.isNearTo(cc)) {
+        creep.moveTo(cc, { reusePath: 5, visualizePathStyle: { stroke: "#f59e0b", opacity: 0.25 } });
+        return { activity: "travel", energyHarvested: 0 };
+      }
+      return { activity: "idle", energyHarvested: 0 };
+    }
   }
 
   // 2. Otherwise withdraw from the nearest stocked Source Container.

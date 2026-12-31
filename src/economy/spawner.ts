@@ -11,8 +11,8 @@ const PART_COST = {
 
 export const SOURCE_ENERGY_PER_TICK = 10; // 3,000 energy regenerated every 300 ticks
 const MAX_GENERALIST_WORKERS = 10;
-const MAX_HAULERS = 6;
-const MAX_HAULER_CARRY_PARTS = 24;
+const MAX_HAULERS = 8;
+const MAX_HAULER_CARRY_PARTS = 40;
 
 export interface BodySpec {
   parts: BodyPartConstant[];
@@ -181,7 +181,8 @@ export function computeTargetWorkers(
 
 /**
  * Transport capacity physics for dedicated haulers:
- * To move `10 e/t` across round-trip distance `2 * d` (at 1 tile/tick), we need `20 * d` energy
+ * ~85% of harvested energy travels all the way to the Controller (and ~15% to Spawn/Extensions).
+ * Sustaining `10 e/t` across round-trip distance `2 * d` (at 1 tile/tick) requires `20 * d` energy
  * in transit = `ceil(20 * d / 50)` CARRY parts (with a 15% buffer for pickup/dropoff ticks).
  */
 export function computeNeededHaulerCarry(
@@ -191,8 +192,8 @@ export function computeNeededHaulerCarry(
   for (const s of sources) {
     const dSpawn = s.distToSpawn < UNREACHABLE ? s.distToSpawn : 15;
     const dCtrl = s.distToController < UNREACHABLE ? s.distToController : dSpawn;
-    const avgDist = Math.max(5, Math.round((dSpawn + dCtrl) / 2));
-    const rawCarry = Math.ceil((SOURCE_ENERGY_PER_TICK * 2 * avgDist * 1.15) / 50);
+    const effectiveDist = Math.max(5, Math.round(dCtrl * 0.85 + dSpawn * 0.15));
+    const rawCarry = Math.ceil((SOURCE_ENERGY_PER_TICK * 2 * effectiveDist * 1.15) / 50);
     totalCarry += rawCarry;
   }
   return Math.min(MAX_HAULER_CARRY_PARTS, totalCarry);
