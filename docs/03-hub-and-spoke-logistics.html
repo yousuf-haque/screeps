@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>03 · Transport Physics, Weighted Dijkstra Roads, Hub-and-Spoke Storage &amp; Links</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <a href="./index.html">← all notes</a>
+      <span class="meta">Note 03 · Milestone 3A</span>
+    </header>
+
+    <main>
+      <div class="note-meta">
+        <span class="badge">Note 03</span>
+        <span class="tag">#dijkstra</span>
+        <span class="tag">#supply-chains</span>
+        <span class="tag">#hub-and-spoke</span>
+        <span class="tag">#capital-substitution</span>
+      </div>
+      <h1>Breaking the Transport Bottleneck: Dijkstra Highways, Hub-and-Spoke Storage &amp; Energy Links</h1>
+      <p class="subtitle">
+        Fixing the chattering bug pushed useful work up 53% and propelled <code>shard3 / E57S45</code> to RCL 4—which
+        immediately exposed the <em>next</em> binding constraint in the supply chain: <strong>freight capacity</strong>.
+        Here is how four layered engineering &amp; economic upgrades solve transport from first principles.
+      </p>
+
+      <h2>1. Diagnosing the Transport Bottleneck (Layer 1: Capacity &amp; Reservations)</h2>
+
+      <div class="framing">
+        <div class="framing-row">
+          <span class="framing-k">Current Goal</span>
+          <span>Move all <code>20 e/t</code> from our two Sources to Controller <code>(39, 42)</code> without starving upgraders or overflowing Source Containers.</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k q">The Question</span>
+          <span>After fixing chattering, why were both Source Containers pegged at <code>2000/2000</code> while Controller Container <code>(39, 42)</code> dropped to <code>341/2000</code>?</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k why">Why It Matters</span>
+          <span>In the <a href="https://en.wikipedia.org/wiki/Theory_of_constraints" target="_blank" rel="noopener">Theory of Constraints</a>, fixing one bottleneck always reveals the next. Once our 4 upgraders stopped chattering and actually drained <code>16 e/t</code>, our 3 haulers couldn't physically keep up—causing upgraders to fall back to walking 37 tiles across the room again.</span>
+        </div>
+      </div>
+
+      <p>
+        Simple freight physics explained the shortfall immediately:
+      </p>
+      <ul>
+        <li><strong>Source 1 <code>(21,20)</code> → Controller <code>(39,42)</code>:</strong> 28 tiles (56-tick round trip) ⇒ needs <code>10 × 56 / 50 = 11.2 CARRY</code> parts.</li>
+        <li><strong>Source 2 <code>(4,29)</code> → Controller <code>(39,42)</code>:</strong> 37 tiles (74-tick round trip) ⇒ needs <code>10 × 74 / 50 = 14.8 CARRY</code> parts.</li>
+        <li><strong>Physical minimum = 26 CARRY parts</strong> (plus Spawn/Tower detours ⇒ ~30–32 CARRY). Our RCL 2 cap of <code>24 CARRY</code> was mathematically below the room's freight demand!</li>
+      </ul>
+      <p>
+        Commit <code>1137683</code> fixed three software leaks right away: weighting haul sizing toward true Controller
+        distance (<code>0.85·dCtrl + 0.15·dSpawn</code>), keeping upgraders parked beside Controller Container instead
+        of starting a 74-tick walk when it momentarily dips below 50e, and adding
+        <strong>pickup reservations</strong> (<code>selectBestPickup</code>) so two empty haulers split cleanly
+        across both Sources instead of double-booking the same pile.
+      </p>
+
+      <h2>2. Paving Shared Trunk Highways (Layer 2: Weighted Dijkstra in Rust/WASM)</h2>
+
+      <div class="framing">
+        <div class="framing-row">
+          <span class="framing-k">Current Goal</span>
+          <span>Cut hauler spawn cost and fatigue by 33% by paving roads—while minimizing total road tiles (since every road decays and costs maintenance energy).</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k q">The Question</span>
+          <span>In Note 01, unweighted BFS treated plains and swamps identically. How do we route paths that <strong>dodge swamps</strong> (5× fatigue) AND <strong>automatically merge overlapping routes into shared highways</strong>?</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k why">Why It Matters</span>
+          <span>On unpaved plains, a loaded hauler needs <code>1 MOVE</code> per <code>1 CARRY</code> (100e per 50 carry). On paved roads, fatigue halves, so a hauler only needs <code>1 MOVE</code> per <code>2 CARRY</code> (<strong>75e per 50 carry</strong>—33% more cargo per spawn energy!).</span>
+        </div>
+      </div>
+
+      <p>
+        When tiles have different costs, unweighted BFS is no longer optimal—we upgrade to
+        <a href="https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm" target="_blank" rel="noopener">Dijkstra's algorithm</a>
+        backed by a
+        <a href="https://en.wikipedia.org/wiki/Binary_heap" target="_blank" rel="noopener">binary min-heap</a>
+        (<code>weighted_shortest_path</code> in <code>crates/kernel/src/lib.rs</code>). Instead of a simple FIFO queue,
+        a min-heap always expands the <em>lowest-cost</em> frontier tile next.
+      </p>
+      <p>
+        The magic trick for <strong>highway merging</strong> (approximating a
+        <a href="https://en.wikipedia.org/wiki/Steiner_tree_problem" target="_blank" rel="noopener">Steiner tree</a>)
+        is just three edge weights:
+      </p>
+      <ul>
+        <li><strong>Already-planned road:</strong> cost <code>1</code></li>
+        <li><strong>Plain:</strong> cost <code>2</code></li>
+        <li><strong>Swamp:</strong> cost <code>10</code> (5× penalty)</li>
+      </ul>
+      <p>
+        We route each leg sequentially (Spawn → S1, Spawn → S2, Spawn → Controller, S1 → Controller, S2 → Controller)
+        and stamp each path into <code>road_mask</code> before computing the next. Because existing road tiles cost
+        half as much as fresh plains, later routes naturally bend slightly to <strong>share the same trunk road</strong>—fewer
+        tiles to build, fewer tiles for the Tower to maintain! Try painting swamp patches right across your
+        <code>E57S45</code> highways below and watch our real Rust/WASM Dijkstra reroute live:
+      </p>
+
+      <div class="lab">
+        <div class="lab-header">
+          <span class="lab-title">Interactive Lab 1 · Live Rust/WASM Weighted Dijkstra Highways on <code>E57S45</code></span>
+          <span id="wasm-status" class="badge">loading wasm…</span>
+        </div>
+
+        <div class="controls">
+          <button class="tool active" data-tool="swamp">Paint Swamp (cost 10)</button>
+          <button class="tool" data-tool="wall">Paint Wall</button>
+          <button class="tool" data-tool="plain">Erase Plain (cost 2)</button>
+          <button class="tool" id="btn-merge-toggle">Highway Merging: ON</button>
+          <button class="tool" id="btn-reset-live">Reset E57S45</button>
+        </div>
+
+        <div class="grid-layout">
+          <canvas id="bfs-canvas" width="500" height="500"></canvas>
+          <div class="inspector">
+            <strong>Live Dijkstra Stats</strong>
+            <div class="row"><span class="label">5-leg WASM time</span><span id="stat-ms">—</span></div>
+            <div class="row"><span class="label">Unique road tiles</span><span id="stat-roads">—</span></div>
+            <div class="row"><span class="label">Swamp road tiles</span><span id="stat-swamp-roads">—</span></div>
+            <div class="row"><span class="label">Plain upkeep</span><span id="stat-upkeep">—</span></div>
+            <hr style="border: 0; border-top: 1px solid var(--border); margin: 0.25rem 0;" />
+            <strong>RCL 4–5 Landmarks</strong>
+            <div class="row"><span class="label">Storage (1M)</span><span id="stat-storage">—</span></div>
+            <div class="row"><span class="label">Sender Link</span><span id="stat-slink">—</span></div>
+            <div class="row"><span class="label">Controller Link</span><span id="stat-clink">—</span></div>
+            <p style="margin: 0.3rem 0 0; color: var(--muted); font-size: 0.74rem; font-family: var(--sans);">
+              White lines = paved Dijkstra highways. Toggle <strong>Highway Merging ON/OFF</strong> to see how cost-1
+              reuse trims total road count! Green square = RCL 4 Storage; Cyan rings = RCL 5 Teleport Links.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <details class="deep-dive">
+        <summary>CS Refresher: Why a Binary Min-Heap instead of a FIFO Queue?</summary>
+        <p>
+          In unweighted BFS (Note 01), every step costs <code>1</code>, so the first time you reach a tile via a FIFO
+          queue is guaranteed to be the shortest path. Once swamps cost <code>10</code> and roads cost <code>1</code>,
+          a 2-step road path (cost <code>2</code>) beats a 1-step swamp path (cost <code>10</code>)—so FIFO breaks!
+        </p>
+        <p>
+          A <a href="https://en.wikipedia.org/wiki/Binary_heap" target="_blank" rel="noopener">binary min-heap</a>
+          (Rust's <code>BinaryHeap&lt;Reverse&lt;(u16, u16)&gt;&gt;</code>) always pops the globally cheapest
+          unsettled tile in <code>O(log V)</code>, giving exact shortest weighted paths in <code>O(E log V)</code>
+          (~150–300 µs for all 5 legs combined in WASM).
+        </p>
+      </details>
+
+      <h2>3. Hub-and-Spoke Buffering &amp; Capital Substitution (Layers 3 &amp; 4: Storage + Links)</h2>
+
+      <div class="framing">
+        <div class="framing-row">
+          <span class="framing-k">Current Goal</span>
+          <span>Eliminate energy overflow forever at RCL 4, then eliminate our longest 37-tile haul completely at RCL 5.</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k q">The Question</span>
+          <span>When is it cheaper to invest upfront capital in a <strong>Storage hub</strong> or an <strong>Energy Link</strong> (paying a flat 3% energy toll) instead of continuously spawning hauler creeps?</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k why">Why It Matters</span>
+          <span>This is classic microeconomics—<a href="https://en.wikipedia.org/wiki/Factors_of_production#Substitution" target="_blank" rel="noopener">capital-labor substitution</a>. Hauler costs scale <em>linearly with distance</em> (plus CPU and congestion), while a Link's 3% toll (<code>0.30 e/t</code>) is <strong>completely independent of distance</strong>!</span>
+        </div>
+      </div>
+
+      <ul>
+        <li>
+          <strong>Layer 3 — RCL 4 Storage (<a href="https://en.wikipedia.org/wiki/Spoke%E2%80%93hub_distribution_paradigm" target="_blank" rel="noopener">Hub-and-Spoke Model</a>, commit <code>b714287</code>):</strong>
+          Just like FedEx routes packages through Memphis instead of running direct planes between every pair of cities,
+          a central 1,000,000-energy <strong>Storage</strong> next to <code>Spawn1</code> absorbs every temporary
+          supply surplus (zero decay on the floor!) and feeds Spawn, Towers, and builders on demand. One crucial
+          invariant: haulers track <code>fromStorage = true</code> so they never withdraw from Storage and immediately
+          deposit it straight back!
+        </li>
+        <li>
+          <strong>Layer 4 — RCL 5 Energy Links (commit <code>7c74d15</code>):</strong>
+          At RCL 5, we place Sender Link 1 right next to the <em>farthest</em> Source Container (<code>(4, 29)</code>,
+          37 tiles from Controller) and Receiver Link 2 next to Controller Container <code>(39, 42)</code>. Source 2's
+          miner adds 2 <code>CARRY</code> parts (<code>5W 2C 3M</code>) and transfers into the Link on the
+          <strong>same tick</strong> as <code>harvest()</code>—teleporting 800 energy 37 tiles in 1 tick!
+        </li>
+      </ul>
+
+      <div class="lab">
+        <div class="lab-header">
+          <span class="lab-title">Interactive Lab 2 · Break-Even Economics: Plains vs. Paved Roads vs. Teleport Link</span>
+          <span class="badge">Per 10 e/t Source</span>
+        </div>
+
+        <div class="slider-grid">
+          <div class="slider-field">
+            <label><span>One-way distance from Source to Controller</span><span id="lbl-dist">37 tiles (E57S45 S2)</span></label>
+            <input id="in-dist" type="range" min="4" max="45" value="37" />
+          </div>
+        </div>
+
+        <div class="metric-cards">
+          <div class="metric-card">
+            <div class="k">Plains 1:1 Haulers</div>
+            <div class="v" id="out-plains">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">Paved 2:1 Haulers</div>
+            <div class="v" id="out-roads">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">RCL 5 Link (3% toll)</div>
+            <div class="v" id="out-link">—</div>
+          </div>
+          <div class="metric-card">
+            <div class="k">Cheapest Mode</div>
+            <div class="v" id="out-winner" style="font-size: 0.98rem;">—</div>
+          </div>
+        </div>
+        <p id="lab2-note" style="margin: 0.75rem 0 0; font-size: 0.88rem; color: var(--muted);"></p>
+      </div>
+
+      <section class="backlinks">
+        <h2>Explore These Concepts Further</h2>
+        <div class="backlink-grid">
+          <a class="backlink-card" href="https://www.redblobgames.com/pathfinding/a-star/introduction.html" target="_blank" rel="noopener">
+            <div class="title">Red Blob Games: Dijkstra &amp; Weighted Grids ↗</div>
+            <div class="desc">Interactive side-by-side comparison of unweighted BFS vs. weighted Dijkstra.</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Dijkstra%27s_algorithm" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Dijkstra's Algorithm ↗</div>
+            <div class="desc">Min-heap shortest paths on non-negative weighted graphs.</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Spoke%E2%80%93hub_distribution_paradigm" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Hub-and-Spoke Distribution ↗</div>
+            <div class="desc">Why central consolidation hubs beat point-to-point transport networks.</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Steiner_tree_problem" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Steiner Tree Problem ↗</div>
+            <div class="desc">Minimizing total network length by sharing trunk edges between terminals.</div>
+          </a>
+        </div>
+      </section>
+
+      <section class="backlinks">
+        <h2>Where This Lives in the Codebase</h2>
+        <div class="backlink-grid">
+          <div class="backlink-card">
+            <div class="title">Rust Weighted Dijkstra Kernel</div>
+            <div class="desc"><code>crates/kernel/src/lib.rs</code> (<code>weighted_shortest_path</code>).</div>
+          </div>
+          <div class="backlink-card">
+            <div class="title">Planner, Storage &amp; Links</div>
+            <div class="desc"><code>src/room/planner.ts</code>, <code>src/economy/{hauler,spawner,link,miner,buffers}.ts</code>.</div>
+          </div>
+          <a class="backlink-card" href="./dashboard.html">
+            <div class="title">Live Telemetry Dashboard →</div>
+            <div class="desc">Watch RCL 4 → RCL 5 Storage, Roads, and Link transition live on <code>E57S45</code>.</div>
+          </a>
+        </div>
+      </section>
+    </main>
+
+    <script type="module">
+      import initWasm, {
+        bfs_distances,
+        count_open_neighbors,
+        distance_transform,
+        weighted_shortest_path,
+      } from "../src/wasm/screeps_kernel.js";
+
+      const SIZE = 50;
+      const UNREACHABLE = 255;
+      const canvas = document.getElementById("bfs-canvas");
+      const ctx = canvas.getContext("2d");
+      const statusEl = document.getElementById("wasm-status");
+
+      let terrain = new Uint8Array(SIZE * SIZE);
+      let spawn = { x: 24, y: 33 };
+      let controller = { x: 41, y: 41 };
+      let sources = [
+        { x: 22, y: 19 },
+        { x: 3, y: 30 },
+      ];
+      let liveData = null;
+      let mergeHighways = true;
+      let activeTool = "swamp";
+      let painting = false;
+      let wasmReady = false;
+
+      let state = {
+        sourceContainers: [],
+        controllerContainer: null,
+        storage: null,
+        sourceLink: null,
+        controllerLink: null,
+        roads: [],
+      };
+
+      function loadLiveRoom(data) {
+        for (let i = 0; i < SIZE * SIZE; i++) terrain[i] = Number(data.terrain[i]);
+        spawn = { ...data.spawn };
+        controller = { ...data.controller };
+        sources = data.sources.map((s) => ({ ...s }));
+      }
+
+      function isBuildable(x, y) {
+        return x > 1 && y > 1 && x < SIZE - 2 && y < SIZE - 2 && (terrain[y * SIZE + x] & 1) === 0;
+      }
+
+      function recompute() {
+        if (!wasmReady) return;
+        const spDist = bfs_distances(terrain, new Uint8Array([spawn.x, spawn.y]));
+        const ctDist = bfs_distances(terrain, new Uint8Array([controller.x, controller.y]));
+        const dt = distance_transform(terrain);
+
+        const reserved = new Set([
+          spawn.y * SIZE + spawn.x,
+          controller.y * SIZE + controller.x,
+          ...sources.map((s) => s.y * SIZE + s.x),
+        ]);
+
+        // Source containers
+        const sourceContainers = [];
+        for (const src of sources) {
+          let best = null;
+          let bestScore = Infinity;
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              if (!dx && !dy) continue;
+              const nx = src.x + dx;
+              const ny = src.y + dy;
+              if (!isBuildable(nx, ny)) continue;
+              const idx = ny * SIZE + nx;
+              if (reserved.has(idx) || spDist[idx] >= UNREACHABLE) continue;
+              const score = spDist[idx] * 10 + ctDist[idx] * 0.1 + ((terrain[idx] & 2) ? 0.5 : 0);
+              if (score < bestScore) {
+                bestScore = score;
+                best = { x: nx, y: ny };
+              }
+            }
+          }
+          if (best) {
+            sourceContainers.push(best);
+            reserved.add(best.y * SIZE + best.x);
+          }
+        }
+
+        // Controller container
+        let controllerContainer = null;
+        let bestCc = Infinity;
+        for (let dy = -3; dy <= 3; dy++) {
+          for (let dx = -3; dx <= 3; dx++) {
+            const range = Math.max(Math.abs(dx), Math.abs(dy));
+            if (range < 2 || range > 3) continue;
+            const nx = controller.x + dx;
+            const ny = controller.y + dy;
+            if (!isBuildable(nx, ny)) continue;
+            const idx = ny * SIZE + nx;
+            if (reserved.has(idx) || spDist[idx] >= UNREACHABLE) continue;
+            const openN = count_open_neighbors(terrain, nx, ny);
+            const score = spDist[idx] + (range === 2 ? 0 : 4) - openN * 0.6;
+            if (score < bestCc) {
+              bestCc = score;
+              controllerContainer = { x: nx, y: ny };
+            }
+          }
+        }
+        if (controllerContainer) reserved.add(controllerContainer.y * SIZE + controllerContainer.x);
+
+        // First 10 extensions + Tower 1 + Storage (same order as src/room/planner.ts)
+        const parity = (spawn.x + spawn.y) % 2;
+        const cands = [];
+        for (let y = 2; y < SIZE - 2; y++) {
+          for (let x = 2; x < SIZE - 2; x++) {
+            if ((x + y) % 2 !== parity || !isBuildable(x, y)) continue;
+            const idx = y * SIZE + x;
+            if (reserved.has(idx)) continue;
+            const dSp = spDist[idx];
+            if (dSp < 2 || dSp > 14 || dSp >= UNREACHABLE) continue;
+            if (sources.some((s) => Math.max(Math.abs(x - s.x), Math.abs(y - s.y)) <= 2)) continue;
+            if (Math.max(Math.abs(x - controller.x), Math.abs(y - controller.y)) <= 2) continue;
+            const score = dSp * 2 - Math.min(dt[idx], 6) * 0.75 + ((terrain[idx] & 2) ? 3 : 0);
+            cands.push({ x, y, score });
+          }
+        }
+        cands.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+        const roadTerrain = new Uint8Array(terrain);
+        for (const c of cands.slice(0, 10)) {
+          reserved.add(c.y * SIZE + c.x);
+          roadTerrain[c.y * SIZE + c.x] = 1;
+        }
+        const tower = cands[10] ?? null;
+        const storage = cands[11] ?? null;
+        if (tower) {
+          reserved.add(tower.y * SIZE + tower.x);
+          roadTerrain[tower.y * SIZE + tower.x] = 1;
+        }
+        if (storage) {
+          reserved.add(storage.y * SIZE + storage.x);
+          roadTerrain[storage.y * SIZE + storage.x] = 1;
+        }
+
+        // Source Link (farthest source) + Controller Link
+        let sourceLink = null;
+        if (sourceContainers.length > 0) {
+          let farthest = sourceContainers[0];
+          let maxD = -1;
+          for (const sc of sourceContainers) {
+            const d = ctDist[sc.y * SIZE + sc.x];
+            if (d > maxD) {
+              maxD = d;
+              farthest = sc;
+            }
+          }
+          for (let dy = -1; dy <= 1 && !sourceLink; dy++) {
+            for (let dx = -1; dx <= 1 && !sourceLink; dx++) {
+              if (!dx && !dy) continue;
+              const nx = farthest.x + dx;
+              const ny = farthest.y + dy;
+              if (isBuildable(nx, ny) && !reserved.has(ny * SIZE + nx)) {
+                sourceLink = { x: nx, y: ny };
+                reserved.add(ny * SIZE + nx);
+                roadTerrain[ny * SIZE + nx] = 1;
+              }
+            }
+          }
+        }
+        let controllerLink = null;
+        if (controllerContainer) {
+          for (let dy = -1; dy <= 1 && !controllerLink; dy++) {
+            for (let dx = -1; dx <= 1 && !controllerLink; dx++) {
+              if (!dx && !dy) continue;
+              const nx = controllerContainer.x + dx;
+              const ny = controllerContainer.y + dy;
+              if (
+                isBuildable(nx, ny) &&
+                !reserved.has(ny * SIZE + nx) &&
+                Math.max(Math.abs(nx - controller.x), Math.abs(ny - controller.y)) <= 3
+              ) {
+                controllerLink = { x: nx, y: ny };
+                reserved.add(ny * SIZE + nx);
+                roadTerrain[ny * SIZE + nx] = 1;
+              }
+            }
+          }
+        }
+
+        // 5-leg Weighted Dijkstra road planning
+        const roadMask = new Uint8Array(SIZE * SIZE);
+        const legs = [
+          ...sourceContainers.map((sc) => [spawn, sc]),
+          ...(controllerContainer ? [[spawn, controllerContainer]] : []),
+          ...(controllerContainer ? sourceContainers.map((sc) => [sc, controllerContainer]) : []),
+        ];
+
+        const t0 = performance.now();
+        const roads = [];
+        const seen = new Set();
+        for (const [from, to] of legs) {
+          const maskForCall = mergeHighways ? roadMask : new Uint8Array(SIZE * SIZE);
+          const packed = weighted_shortest_path(roadTerrain, maskForCall, from.x, from.y, to.x, to.y);
+          for (let i = 0; i + 1 < packed.length; i += 2) {
+            const rx = packed[i];
+            const ry = packed[i + 1];
+            const idx = ry * SIZE + rx;
+            if (mergeHighways) roadMask[idx] = 1;
+            if (reserved.has(idx) || seen.has(idx)) continue;
+            seen.add(idx);
+            roads.push({ x: rx, y: ry });
+          }
+        }
+        const elapsed = performance.now() - t0;
+
+        state = { sourceContainers, controllerContainer, storage, sourceLink, controllerLink, roads };
+
+        const swampRoads = roads.filter((r) => (terrain[r.y * SIZE + r.x] & 2) !== 0).length;
+        const plainRoads = roads.length - swampRoads;
+        // Road decay: 100 hits / 1000 ticks on plains (0.001 e/t), 500 hits / 1000 ticks on swamps (0.005 e/t)
+        const upkeep = plainRoads * 0.001 + swampRoads * 0.005;
+
+        document.getElementById("stat-ms").textContent = `${(elapsed * 1000).toFixed(0)} µs`;
+        document.getElementById("stat-roads").textContent = `${roads.length} tiles`;
+        document.getElementById("stat-swamp-roads").textContent = `${swampRoads} tiles`;
+        document.getElementById("stat-upkeep").textContent = `${upkeep.toFixed(2)} e/t`;
+        document.getElementById("stat-storage").textContent = storage ? `(${storage.x},${storage.y})` : "—";
+        document.getElementById("stat-slink").textContent = sourceLink ? `(${sourceLink.x},${sourceLink.y})` : "—";
+        document.getElementById("stat-clink").textContent = controllerLink
+          ? `(${controllerLink.x},${controllerLink.y})`
+          : "—";
+
+        renderCanvas();
+      }
+
+      function renderCanvas() {
+        const cell = canvas.width / SIZE;
+        for (let y = 0; y < SIZE; y++) {
+          for (let x = 0; x < SIZE; x++) {
+            const v = terrain[y * SIZE + x];
+            ctx.fillStyle = (v & 1) !== 0 ? "#1e293b" : (v & 2) !== 0 ? "#3f6212" : "#e7e5df";
+            ctx.fillRect(x * cell, y * cell, cell, cell);
+          }
+        }
+
+        // Roads (bright crisp slate/white tiles)
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = "#475569";
+        ctx.lineWidth = 1;
+        for (const r of state.roads) {
+          ctx.fillRect(r.x * cell + 1.5, r.y * cell + 1.5, cell - 3, cell - 3);
+          ctx.strokeRect(r.x * cell + 1.5, r.y * cell + 1.5, cell - 3, cell - 3);
+        }
+
+        // Storage (emerald square)
+        if (state.storage) {
+          ctx.fillStyle = "#10b981";
+          ctx.strokeStyle = "#064e3b";
+          ctx.lineWidth = 1.6;
+          ctx.fillRect(state.storage.x * cell + 1, state.storage.y * cell + 1, cell - 2, cell - 2);
+          ctx.strokeRect(state.storage.x * cell + 1, state.storage.y * cell + 1, cell - 2, cell - 2);
+        }
+
+        // Links (cyan circles)
+        for (const lk of [state.sourceLink, state.controllerLink]) {
+          if (!lk) continue;
+          ctx.fillStyle = "#06b6d4";
+          ctx.strokeStyle = "#164e63";
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc((lk.x + 0.5) * cell, (lk.y + 0.5) * cell, cell * 0.42, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+
+        // Spawn, Controller, Sources
+        ctx.fillStyle = "#0f172a";
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.fillRect(spawn.x * cell + 1, spawn.y * cell + 1, cell - 2, cell - 2);
+        ctx.strokeRect(spawn.x * cell + 1, spawn.y * cell + 1, cell - 2, cell - 2);
+
+        ctx.fillStyle = "#7c3aed";
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc((controller.x + 0.5) * cell, (controller.y + 0.5) * cell, cell * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        for (const s of sources) {
+          const cx = (s.x + 0.5) * cell;
+          const cy = (s.y + 0.5) * cell;
+          const r = cell * 0.45;
+          ctx.fillStyle = "#facc15";
+          ctx.strokeStyle = "#78350f";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy - r);
+          ctx.lineTo(cx + r, cy);
+          ctx.lineTo(cx, cy + r);
+          ctx.lineTo(cx - r, cy);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      function tileFromEvent(e) {
+        const rect = canvas.getBoundingClientRect();
+        return {
+          x: Math.max(0, Math.min(SIZE - 1, Math.floor(((e.clientX - rect.left) / rect.width) * SIZE))),
+          y: Math.max(0, Math.min(SIZE - 1, Math.floor(((e.clientY - rect.top) / rect.height) * SIZE))),
+        };
+      }
+
+      function applyTool(x, y) {
+        const idx = y * SIZE + x;
+        terrain[idx] = activeTool === "wall" ? 1 : activeTool === "swamp" ? 2 : 0;
+        recompute();
+      }
+
+      canvas.addEventListener("pointerdown", (e) => {
+        painting = true;
+        canvas.setPointerCapture(e.pointerId);
+        const { x, y } = tileFromEvent(e);
+        applyTool(x, y);
+      });
+      canvas.addEventListener("pointermove", (e) => {
+        if (!painting) return;
+        const { x, y } = tileFromEvent(e);
+        applyTool(x, y);
+      });
+      canvas.addEventListener("pointerup", () => {
+        painting = false;
+      });
+
+      document.querySelectorAll("button.tool[data-tool]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("button.tool[data-tool]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          activeTool = btn.dataset.tool;
+        });
+      });
+
+      const mergeBtn = document.getElementById("btn-merge-toggle");
+      mergeBtn.addEventListener("click", () => {
+        mergeHighways = !mergeHighways;
+        mergeBtn.textContent = `Highway Merging: ${mergeHighways ? "ON" : "OFF"}`;
+        recompute();
+      });
+
+      document.getElementById("btn-reset-live").addEventListener("click", () => {
+        if (liveData) loadLiveRoom(liveData);
+        recompute();
+      });
+
+      try {
+        const [res] = await Promise.all([fetch("./data/e57s45.json"), initWasm()]);
+        if (res.ok) {
+          liveData = await res.json();
+          loadLiveRoom(liveData);
+        }
+        wasmReady = true;
+        statusEl.textContent = "screeps_kernel.wasm live";
+        recompute();
+      } catch (err) {
+        statusEl.className = "status-err";
+        statusEl.textContent = `WASM failed (serve via "mise run docs"): ${err.message}`;
+      }
+
+      // --- Lab 2: Transport Break-Even Calculator ---
+      const inDist = document.getElementById("in-dist");
+      function updateTransportLab() {
+        const d = Number(inDist.value);
+        const tag = d === 37 ? " (E57S45 S2)" : d === 28 ? " (E57S45 S1)" : "";
+        document.getElementById("lbl-dist").textContent = `${d} tiles${tag}`;
+
+        const carryNeeded = Math.ceil((10 * 2 * d * 1.15) / 50);
+        // Plains 1:1 hauler: 100e per CARRY every 1500t
+        const plainsCost = (carryNeeded * 100) / 1500;
+        // Paved 2:1 hauler: 75e per CARRY every 1500t + road decay (0.001 e/t per plain tile)
+        const roadCost = (carryNeeded * 75) / 1500 + d * 0.001;
+        // RCL 5 Link: flat 3% of 10 e/t = 0.30 e/t + 200e extra miner CARRY/MOVE every 1500t (0.13 e/t)
+        const linkCost = 0.3 + 200 / 1500;
+
+        document.getElementById("out-plains").textContent = `${plainsCost.toFixed(2)} e/t`;
+        document.getElementById("out-roads").textContent = `${roadCost.toFixed(2)} e/t`;
+        document.getElementById("out-link").textContent = `${linkCost.toFixed(2)} e/t`;
+
+        const minCost = Math.min(plainsCost, roadCost, linkCost);
+        const winner =
+          minCost === linkCost
+            ? "RCL 5 Link!"
+            : minCost === roadCost
+              ? "Paved 2:1 Haulers"
+              : "Plains Haulers";
+        document.getElementById("out-winner").textContent = winner;
+
+        const note = document.getElementById("lab2-note");
+        if (linkCost < roadCost) {
+          note.textContent = `At ${d} tiles, teleporting via Link saves ${(roadCost - linkCost).toFixed(2)} e/t over paved haulers (${(plainsCost - linkCost).toFixed(2)} e/t over unpaved plains) AND frees ${carryNeeded} CARRY parts + movement CPU!`;
+        } else {
+          note.textContent = `At short distance (${d} tiles), paved 2:1 haulers beat the Link's 3% energy toll—Links win once one-way distance crosses ~18 tiles.`;
+        }
+      }
+      inDist.addEventListener("input", updateTransportLab);
+      updateTransportLab();
+    </script>
+  </body>
+</html>
