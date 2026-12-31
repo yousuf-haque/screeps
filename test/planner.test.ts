@@ -102,5 +102,16 @@ describe("Automated RCL 2-3 room planner on live shard3/E57S45 terrain", () => {
       expect(terrain[r.y * ROOM_SIZE + r.x] & 1).toBe(0);
       expect(occupied.has(`${r.x},${r.y}`)).toBe(false);
     }
+
+    // Dinic's min-cut ramparts enclose the core base cleanly inside buildable bounds (2..47)
+    expect(plan.ramparts.length).toBeGreaterThan(5);
+    expect(plan.ramparts.length).toBeLessThan(40);
+    for (const rp of plan.ramparts) {
+      expect(rp.x).toBeGreaterThanOrEqual(2);
+      expect(rp.x).toBeLessThanOrEqual(47);
+      expect(rp.y).toBeGreaterThanOrEqual(2);
+      expect(rp.y).toBeLessThanOrEqual(47);
+      expect(terrain[rp.y * ROOM_SIZE + rp.x] & 1).toBe(0);
+    }
   });
 });

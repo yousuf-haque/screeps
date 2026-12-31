@@ -1,4 +1,4 @@
-import { count_open_neighbors, ROOM_SIZE, UNREACHABLE, weighted_shortest_path } from "../wasm";
+import { count_open_neighbors, min_cut_ramparts, ROOM_SIZE, UNREACHABLE, weighted_shortest_path } from "../wasm";
 import type { RoomSurvey } from "./survey";
 
 export interface GridPoint {
@@ -27,6 +27,8 @@ export interface RoomPlan {
   extensions: GridPoint[];
   /** Shared trunk highways computed via Rust/WASM Weighted Dijkstra (avoids swamps, merges legs). */
   roads: GridPoint[];
+  /** Exact mathematically minimum Rampart perimeter computed via Rust/WASM Dinic's Max-Flow/Min-Cut. */
+  ramparts: GridPoint[];
 }
 
 export interface RoomPlanInput {
@@ -338,6 +340,33 @@ export function computeRoomPlan(input: RoomPlanInput): RoomPlan {
     }
   }
 
+  // 7. Dinic's Max-Flow / Min-Cut Rampart Perimeter protecting core structures with a 3-tile
+  //    anti-ranged buffer (`RANGED_ATTACK` shoots up to range 3).
+  const protectMask = new Uint8Array(ROOM_SIZE * ROOM_SIZE);
+  const coreTargets: GridPoint[] = [...extensions];
+  if (spawnPos) coreTargets.push(spawnPos);
+  if (storage) coreTargets.push(storage);
+  if (tower) coreTargets.push(tower);
+  if (tower2) coreTargets.push(tower2);
+
+  for (const pt of coreTargets) {
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        const nx = pt.x + dx;
+        const ny = pt.y + dy;
+        if (nx <= 2 || ny <= 2 || nx >= ROOM_SIZE - 3 || ny >= ROOM_SIZE - 3) continue;
+        const idx = keyOf(nx, ny);
+        if ((terrain[idx] & 1) === 0) protectMask[idx] = 1;
+      }
+    }
+  }
+
+  const cutPacked = min_cut_ramparts(terrain, protectMask);
+  const ramparts: GridPoint[] = [];
+  for (let i = 0; i + 1 < cutPacked.length; i += 2) {
+    ramparts.push({ x: cutPacked[i], y: cutPacked[i + 1] });
+  }
+
   return {
     sourceContainers,
     controllerContainer,
@@ -348,6 +377,7 @@ export function computeRoomPlan(input: RoomPlanInput): RoomPlan {
     controllerLink,
     extensions,
     roads,
+    ramparts,
   };
 }
 
@@ -502,6 +532,23 @@ export function ensureConstructionSites(room: Room, plan: RoomPlan): void {
       }
     }
   }
+
+  // Stage 7 (RCL 4+ once Storage & Tower 1 are online): build Dinic's min-cut Ramparts in small
+  // batches of 3 so Towers can fortify newly built 1-HP ramparts before they decay!
+  if (rcl >= 4 && room.storage && plan.ramparts.length > 0) {
+    const activeRampartSites = room.find(FIND_MY_CONSTRUCTION_SITES, {
+      filter: (s) => s.structureType === STRUCTURE_RAMPART,
+    }).length;
+    let rampartBudget = Math.max(0, 3 - activeRampartSites);
+    for (const rp of plan.ramparts) {
+      if (rampartBudget <= 0) break;
+      if (!hasStructureOrSite(room, rp.x, rp.y, STRUCTURE_RAMPART)) {
+        if (room.createConstructionSite(rp.x, rp.y, STRUCTURE_RAMPART) === OK) {
+          rampartBudget--;
+        }
+      }
+    }
+  }
 }
 
 /** Returns true once at least 60% of planned road tiles are built (enabling 2:1 CARRY:MOVE haulers). */
@@ -568,6 +615,14 @@ export function drawPlanBlueprints(room: Room, plan: RoomPlan): void {
       stroke: "#06b6d4",
       opacity: 0.7,
       strokeWidth: 0.08,
+    });
+  }
+  for (const rp of plan.ramparts) {
+    v.rect(rp.x - 0.44, rp.y - 0.44, 0.88, 0.88, {
+      fill: "transparent",
+      stroke: "#22c55e",
+      opacity: 0.45,
+      strokeWidth: 0.07,
     });
   }
 }
