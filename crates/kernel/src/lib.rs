@@ -276,6 +276,237 @@ pub fn weighted_shortest_path(
     out
 }
 
+#[derive(Clone, Copy)]
+struct FlowEdge {
+    to: u16,
+    rev: u16,
+    cap: u16,
+}
+
+struct Dinic {
+    adj: Vec<Vec<FlowEdge>>,
+    level: Vec<i32>,
+    iter: Vec<usize>,
+}
+
+impl Dinic {
+    fn new(n: usize) -> Self {
+        Self {
+            adj: vec![Vec::new(); n],
+            level: vec![-1; n],
+            iter: vec![0; n],
+        }
+    }
+
+    fn add_edge(&mut self, from: usize, to: usize, cap: u16) {
+        let rev_from = self.adj[to].len() as u16;
+        let rev_to = self.adj[from].len() as u16;
+        self.adj[from].push(FlowEdge {
+            to: to as u16,
+            rev: rev_from,
+            cap,
+        });
+        self.adj[to].push(FlowEdge {
+            to: from as u16,
+            rev: rev_to,
+            cap: 0,
+        });
+    }
+
+    fn bfs(&mut self, s: usize, t: usize) -> bool {
+        self.level.fill(-1);
+        let mut queue = Vec::with_capacity(self.adj.len());
+        self.level[s] = 0;
+        queue.push(s);
+
+        let mut head = 0;
+        while head < queue.len() {
+            let v = queue[head];
+            head += 1;
+            let next_lvl = self.level[v] + 1;
+            for e in &self.adj[v] {
+                let to = e.to as usize;
+                if e.cap > 0 && self.level[to] < 0 {
+                    self.level[to] = next_lvl;
+                    queue.push(to);
+                }
+            }
+        }
+        self.level[t] >= 0
+    }
+
+    fn dfs(&mut self, v: usize, t: usize, pushed: u16) -> u16 {
+        if v == t || pushed == 0 {
+            return pushed;
+        }
+        while self.iter[v] < self.adj[v].len() {
+            let idx = self.iter[v];
+            let edge = self.adj[v][idx];
+            let to = edge.to as usize;
+            if edge.cap > 0 && self.level[to] == self.level[v] + 1 {
+                let tr = self.dfs(to, t, pushed.min(edge.cap));
+                if tr > 0 {
+                    self.adj[v][idx].cap -= tr;
+                    let rev = edge.rev as usize;
+                    self.adj[to][rev].cap += tr;
+                    return tr;
+                }
+            }
+            self.iter[v] += 1;
+        }
+        0
+    }
+
+    fn max_flow(&mut self, s: usize, t: usize) -> u32 {
+        const INF: u16 = u16::MAX / 2;
+        let mut flow = 0u32;
+        while self.bfs(s, t) {
+            self.iter.fill(0);
+            loop {
+                let pushed = self.dfs(s, t, INF);
+                if pushed == 0 {
+                    break;
+                }
+                flow += pushed as u32;
+            }
+        }
+        flow
+    }
+
+    fn reachable_from(&self, s: usize) -> Vec<bool> {
+        let mut seen = vec![false; self.adj.len()];
+        let mut queue = Vec::with_capacity(self.adj.len());
+        seen[s] = true;
+        queue.push(s);
+        let mut head = 0;
+        while head < queue.len() {
+            let v = queue[head];
+            head += 1;
+            for e in &self.adj[v] {
+                let to = e.to as usize;
+                if e.cap > 0 && !seen[to] {
+                    seen[to] = true;
+                    queue.push(to);
+                }
+            }
+        }
+        seen
+    }
+}
+
+/// Computes the mathematically minimum set of buildable Rampart tiles separating a protected
+/// interior zone from all walkable room exits using Vertex-Split Dinic's Max-Flow / Min-Cut.
+///
+/// - `terrain`: 2,500-byte room terrain (`RoomTerrain.getRawBuffer()`, bit 0 = wall).
+/// - `protect_mask`: 2,500-byte mask where non-zero bytes mark interior tiles to defend.
+/// - Ramparts cannot be built on outer border rim tiles (`x <= 1 || y <= 1 || x >= 48 || y >= 48`);
+///   those tiles receive infinite vertex capacity so the cut always snaps cleanly inside `2..=47`.
+/// - Returns packed `[x0, y0, x1, y1, ...]` of exact minimum-cut rampart tiles.
+#[wasm_bindgen]
+pub fn min_cut_ramparts(terrain: &[u8], protect_mask: &[u8]) -> Vec<u8> {
+    if terrain.len() != GRID_LEN || protect_mask.len() != GRID_LEN {
+        return Vec::new();
+    }
+
+    const SOURCE: usize = GRID_LEN * 2;
+    const SINK: usize = GRID_LEN * 2 + 1;
+    const INF: u16 = u16::MAX / 2;
+
+    let mut dinic = Dinic::new(GRID_LEN * 2 + 2);
+
+    // 1. Mark tiles in the unbuildable exit rim (within 1 tile of any walkable room border exit)
+    //    as un-cuttable (`INF` capacity) because Screeps forbids building walls/ramparts at `0,1,48,49`.
+    let mut exit_zone = [false; GRID_LEN];
+    for y in 0..ROOM_SIZE {
+        for x in 0..ROOM_SIZE {
+            let is_outer = x == 0 || y == 0 || x == ROOM_SIZE - 1 || y == ROOM_SIZE - 1;
+            if !is_outer {
+                continue;
+            }
+            let idx = y * ROOM_SIZE + x;
+            if is_wall(terrain, idx) {
+                continue;
+            }
+            exit_zone[idx] = true;
+            for (dx, dy) in NEIGHBORS {
+                let nx = x as isize + dx;
+                let ny = y as isize + dy;
+                if nx >= 0 && ny >= 0 && nx < ROOM_SIZE as isize && ny < ROOM_SIZE as isize {
+                    let nidx = ny as usize * ROOM_SIZE + nx as usize;
+                    if !is_wall(terrain, nidx) {
+                        exit_zone[nidx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Build vertex-split graph: each walkable tile `i` splits into `in = 2*i` -> `out = 2*i + 1`.
+    for y in 0..ROOM_SIZE {
+        for x in 0..ROOM_SIZE {
+            let idx = y * ROOM_SIZE + x;
+            if is_wall(terrain, idx) {
+                continue;
+            }
+            let v_in = idx * 2;
+            let v_out = v_in + 1;
+            let is_rim = x <= 1 || y <= 1 || x >= ROOM_SIZE - 2 || y >= ROOM_SIZE - 2;
+            let is_protected = protect_mask[idx] != 0;
+
+            if exit_zone[idx] {
+                dinic.add_edge(v_in, v_out, INF);
+                dinic.add_edge(v_out, SINK, INF);
+            } else if is_protected {
+                dinic.add_edge(SOURCE, v_in, INF);
+                dinic.add_edge(v_in, v_out, INF);
+            } else if is_rim {
+                // Non-exit border rim tile: still unbuildable in Screeps.
+                dinic.add_edge(v_in, v_out, INF);
+            } else {
+                // Buildable interior tile: can be cut (walled with 1 rampart) at unit cost 1.
+                dinic.add_edge(v_in, v_out, 1);
+            }
+
+            // 8-connected movement edges (`out(u) -> in(v)` with INF capacity) prevent diagonal leaks!
+            for (dx, dy) in NEIGHBORS {
+                let nx = x as isize + dx;
+                let ny = y as isize + dy;
+                if nx < 0 || ny < 0 || nx >= ROOM_SIZE as isize || ny >= ROOM_SIZE as isize {
+                    continue;
+                }
+                let nidx = ny as usize * ROOM_SIZE + nx as usize;
+                if !is_wall(terrain, nidx) {
+                    dinic.add_edge(v_out, nidx * 2, INF);
+                }
+            }
+        }
+    }
+
+    // 3. Solve Max-Flow, then extract exact Minimum Vertex Cut from residual reachability.
+    let flow = dinic.max_flow(SOURCE, SINK);
+    if flow == 0 || flow >= INF as u32 {
+        return Vec::new();
+    }
+
+    let reachable = dinic.reachable_from(SOURCE);
+    let mut cut = Vec::with_capacity((flow as usize) * 2);
+
+    for y in 2..ROOM_SIZE - 2 {
+        for x in 2..ROOM_SIZE - 2 {
+            let idx = y * ROOM_SIZE + x;
+            if is_wall(terrain, idx) || protect_mask[idx] != 0 || exit_zone[idx] {
+                continue;
+            }
+            if reachable[idx * 2] && !reachable[idx * 2 + 1] {
+                cut.push(x as u8);
+                cut.push(y as u8);
+            }
+        }
+    }
+
+    cut
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,5 +645,38 @@ mod tests {
             .filter(|p| roads[p[1] as usize * ROOM_SIZE + p[0] as usize] != 0)
             .count();
         assert!(on_road >= 6, "expected path to reuse existing road highway, got {on_road}");
+    }
+
+    #[test]
+    fn min_cut_seals_corridor_chokepoint_and_blocks_all_8_connected_paths() {
+        let mut terrain = vec![TERRAIN_MASK_WALL; GRID_LEN];
+        // Carve two open rooms separated by a 2-tile wide chokepoint at x = 15, y = 24..=25:
+        // Left chamber (connected to West exit x = 0..14, y = 20..30)
+        // Right chamber (protected base x = 16..35, y = 20..30)
+        for y in 20..=30 {
+            for x in 0..=14 {
+                terrain[y * ROOM_SIZE + x] = 0;
+            }
+            for x in 16..=35 {
+                terrain[y * ROOM_SIZE + x] = 0;
+            }
+        }
+        terrain[24 * ROOM_SIZE + 15] = 0;
+        terrain[25 * ROOM_SIZE + 15] = 0;
+
+        let mut protect = vec![0u8; GRID_LEN];
+        protect[25 * ROOM_SIZE + 25] = 1;
+
+        let cut = min_cut_ramparts(&terrain, &protect);
+        // Minimum vertex cut across a 2-tile corridor is EXACTLY 2 ramparts at (15,24) and (15,25)!
+        assert_eq!(cut.len(), 4, "expected exactly 2 rampart tiles, got {:?}", cut);
+
+        // Verify the cut actually seals the room: placing walls on all cut tiles makes (25,25) unreachable from (0,25)
+        let mut sealed = terrain.clone();
+        for pair in cut.chunks_exact(2) {
+            sealed[pair[1] as usize * ROOM_SIZE + pair[0] as usize] = TERRAIN_MASK_WALL;
+        }
+        let dist = bfs_distances(&sealed, &[0, 25]);
+        assert_eq!(dist[25 * ROOM_SIZE + 25], UNREACHABLE);
     }
 }

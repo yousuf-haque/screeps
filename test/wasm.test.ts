@@ -7,6 +7,7 @@ import {
   count_open_neighbors,
   distance_transform,
   initWasm,
+  min_cut_ramparts,
   ROOM_SIZE,
   UNREACHABLE,
   weighted_shortest_path,
@@ -82,5 +83,50 @@ describe("Rust/WASM terrain BFS kernel", () => {
     for (let i = 0; i < path.length; i += 2) {
       expect(terrain[path[i + 1] * ROOM_SIZE + path[i]] & 2).toBe(0);
     }
+  });
+
+  it("computes an exact leak-proof min-cut rampart perimeter on live E57S45 terrain", () => {
+    const roomData = JSON.parse(
+      fs.readFileSync(path.resolve(import.meta.dirname, "../docs/data/e57s45.json"), "utf8"),
+    ) as { spawn: { x: number; y: number }; terrain: string };
+    const terrain = new Uint8Array(ROOM_SIZE * ROOM_SIZE);
+    for (let i = 0; i < terrain.length; i++) terrain[i] = Number(roomData.terrain[i]);
+
+    // Protect a 9x9 box around Spawn1 (24,33)
+    const protect = new Uint8Array(ROOM_SIZE * ROOM_SIZE);
+    for (let dy = -4; dy <= 4; dy++) {
+      for (let dx = -4; dx <= 4; dx++) {
+        const idx = (roomData.spawn.y + dy) * ROOM_SIZE + (roomData.spawn.x + dx);
+        if ((terrain[idx] & 1) === 0) protect[idx] = 1;
+      }
+    }
+
+    const cut = min_cut_ramparts(terrain, protect);
+    const tileCount = cut.length / 2;
+    expect(tileCount).toBeGreaterThan(0);
+    // Should be far smaller than naive 35 exit tiles or 40-tile box perimeter!
+    expect(tileCount).toBeLessThan(35);
+
+    // Proof of leak-proofness: walling off the cut tiles makes Spawn1 completely unreachable from EVERY room exit!
+    const sealed = new Uint8Array(terrain);
+    for (let i = 0; i < cut.length; i += 2) {
+      const x = cut[i];
+      const y = cut[i + 1];
+      expect(x).toBeGreaterThanOrEqual(2);
+      expect(x).toBeLessThanOrEqual(47);
+      expect(y).toBeGreaterThanOrEqual(2);
+      expect(y).toBeLessThanOrEqual(47);
+      sealed[y * ROOM_SIZE + x] = 1;
+    }
+
+    const exitSeeds: number[] = [];
+    for (let i = 0; i < ROOM_SIZE; i++) {
+      if ((terrain[i] & 1) === 0) exitSeeds.push(i, 0);
+      if ((terrain[49 * ROOM_SIZE + i] & 1) === 0) exitSeeds.push(i, 49);
+      if ((terrain[i * ROOM_SIZE] & 1) === 0) exitSeeds.push(0, i);
+      if ((terrain[i * ROOM_SIZE + 49] & 1) === 0) exitSeeds.push(49, i);
+    }
+    const distFromExits = bfs_distances(sealed, new Uint8Array(exitSeeds));
+    expect(distFromExits[roomData.spawn.y * ROOM_SIZE + roomData.spawn.x]).toBe(UNREACHABLE);
   });
 });
