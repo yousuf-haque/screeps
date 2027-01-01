@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>04 · Dinic's Max-Flow / Min-Cut Defense &amp; Cost-Asymmetric Towers</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <a href="./index.html">← all notes</a>
+      <span class="meta">Note 04 · Milestone 4A</span>
+    </header>
+
+    <main>
+      <div class="note-meta">
+        <span class="badge">Note 04</span>
+        <span class="tag">#max-flow</span>
+        <span class="tag">#min-cut</span>
+        <span class="tag">#dinic</span>
+        <span class="tag">#game-theory</span>
+      </div>
+      <h1>Minimum-Cost Rampart Perimeters (Dinic's Min-Cut) &amp; Anti-Drain Defense</h1>
+      <p class="subtitle">
+        Every Rampart tile you build decays forever and dilutes your energy across a wider wall. Before Novice
+        protection drops on <code>shard3 / E57S45</code>, we use one of computer science's crown jewels—the
+        <a href="https://en.wikipedia.org/wiki/Max-flow_min-cut_theorem" target="_blank" rel="noopener">Max-Flow Min-Cut Theorem</a>—in
+        Rust/WASM to compute the <strong>mathematically smallest leak-proof wall</strong> around our base.
+      </p>
+
+      <h2>1. Turning a 50×50 Cave into a Flow Network (Vertex-Split Dinic's)</h2>
+
+      <div class="framing">
+        <div class="framing-row">
+          <span class="framing-k">Current Goal</span>
+          <span>Seal our core base (Spawn, Storage, Towers, Extensions) off from all W/S/E room exits using the fewest possible Rampart tiles, while keeping walls at least 3 tiles away from core structures so ranged creeps can't snipe over them.</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k q">The Question</span>
+          <span>Walling off all 35 room-exit border tiles is expensive, and drawing a naive square box around Spawn ignores free natural rock ridges. <strong>How do we prove we found the smallest possible leak-proof perimeter?</strong></span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k why">Why It Matters</span>
+          <span>Every Rampart decays by 300 hits every 100 ticks and must be fortified to 100k–10M+ HP. Cutting a perimeter from 35 tiles down to ~15–20 tiles permanently cuts defense energy cost in half—and makes every tile twice as thick for the same budget.</span>
+        </div>
+      </div>
+
+      <p>
+        Imagine pumping water from our <strong>protected core</strong> (the <em>Source</em>) out toward every
+        <strong>room exit</strong> (the <em>Sink</em>). If every buildable tile in between is a narrow pipe that lets
+        only <strong>1 gallon/second</strong> pass through, then the maximum gallons/second that can escape the room
+        equals the <strong>minimum number of tiles you must block</strong> to stop all water from escaping!
+      </p>
+      <p>
+        That equivalence is the
+        <a href="https://en.wikipedia.org/wiki/Max-flow_min-cut_theorem" target="_blank" rel="noopener">Max-Flow Min-Cut Theorem</a>.
+        Because Screeps walls block <em>tiles (vertices)</em> rather than edges, we apply two classic graph tricks in
+        <code>crates/kernel/src/lib.rs</code>:
+      </p>
+      <ul>
+        <li>
+          <strong><a href="https://en.wikipedia.org/wiki/Vertex_separator" target="_blank" rel="noopener">Vertex Splitting</a>:</strong>
+          Each tile <code>i</code> splits into two nodes, <code>in(i) → out(i)</code>, connected by an edge of
+          capacity <code>1</code> (or <code>∞</code> for unbuildable rim tiles <code>0, 1, 48, 49</code> and
+          protected core tiles).
+        </li>
+        <li>
+          <strong>8-Connected Diagonal Edges (<code>out(u) → in(v)</code>, capacity <code>∞</code>):</strong>
+          Because Screeps creeps step diagonally, modeling all 8 neighbors guarantees the resulting cut has
+          <strong>zero diagonal leaks</strong>.
+        </li>
+        <li>
+          <strong><a href="https://en.wikipedia.org/wiki/Dinic%27s_algorithm" target="_blank" rel="noopener">Dinic's Algorithm</a>:</strong>
+          Alternates BFS level graphs with DFS blocking flows (with current-arc pointers) to find max flow across all
+          5,002 split nodes in a few milliseconds inside WebAssembly. Any tile where <code>in(i)</code> is reachable
+          from the base in the residual graph but <code>out(i)</code> is <em>not</em> is an exact min-cut Rampart!
+        </li>
+      </ul>
+
+      <div class="lab">
+        <div class="lab-header">
+          <span class="lab-title">Interactive Lab 1 · Live Rust/WASM Dinic's Min-Cut on <code>shard3 / E57S45</code></span>
+          <span id="wasm-status" class="badge">loading wasm…</span>
+        </div>
+
+        <div class="controls">
+          <button class="tool active" data-tool="protect">Paint Protected Zone</button>
+          <button class="tool" data-tool="unprotect">Erase Protected</button>
+          <button class="tool" data-tool="wall">Paint Rock Wall</button>
+          <button class="tool" id="btn-preset-core">Preset: E57S45 Core</button>
+          <button class="tool" id="btn-preset-ctrl">Preset: Core + Controller</button>
+        </div>
+
+        <div class="grid-layout">
+          <canvas id="bfs-canvas" width="500" height="500"></canvas>
+          <div class="inspector">
+            <strong>Live Dinic's Readout</strong>
+            <div class="row"><span class="label">Dinic's runtime</span><span id="stat-ms">—</span></div>
+            <div class="row"><span class="label">Exact Min-Cut</span><span id="stat-cut">—</span></div>
+            <div class="row"><span class="label">Naive exit wall</span><span id="stat-exits">—</span></div>
+            <div class="row"><span class="label">100k HP energy</span><span id="stat-energy">—</span></div>
+            <div class="row"><span class="label">Decay upkeep</span><span id="stat-upkeep">—</span></div>
+            <hr style="border: 0; border-top: 1px solid var(--border); margin: 0.25rem 0;" />
+            <p style="margin: 0; color: var(--muted); font-size: 0.74rem; font-family: var(--sans);">
+              Blue tint = Protected Zone (core + 3-tile anti-ranged buffer). <strong>Bright green squares</strong> =
+              exact mathematically minimum Ramparts. Try painting over Source 2 <code>(3,30)</code> on the West edge
+              to see why leaving it outside saves massive wall upkeep!
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <details class="deep-dive">
+        <summary>CS Refresher: Why Dinic's beats Edmonds-Karp on unit-capacity grids</summary>
+        <p>
+          <a href="https://en.wikipedia.org/wiki/Edmonds%E2%80%93Karp_algorithm" target="_blank" rel="noopener">Edmonds-Karp</a>
+          runs a fresh BFS for every single augmenting path (<code>O(VE²)</code>).
+          <a href="https://en.wikipedia.org/wiki/Dinic%27s_algorithm" target="_blank" rel="noopener">Dinic's algorithm</a>
+          pushes an entire <em>blocking flow</em> per BFS phase using DFS with a current-arc pointer—achieving
+          <code>O(E √V)</code> on unit-capacity vertex-split networks!
+        </p>
+        <p>
+          This is the textbook example of why we built a Rust/WASM bridge: Screeps has no native max-flow API, and
+          solving a 5,002-node, ~40,000-edge residual graph in compiled Rust runs in just a few milliseconds once per
+          global reset.
+        </p>
+      </details>
+
+      <h2>2. Game Theory in Defense: Defeating Tower Drain-Baiting</h2>
+
+      <div class="framing">
+        <div class="framing-row">
+          <span class="framing-k">Current Goal</span>
+          <span>Ensure our Towers kill real threats quickly without letting an enemy cheap-drain our energy reserves.</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k q">The Question</span>
+          <span>Why is the naive rule <em>"Tower attacks the closest hostile creep"</em> easily exploited by veteran players?</span>
+        </div>
+        <div class="framing-row">
+          <span class="framing-k why">Why It Matters</span>
+          <span>Screeps Tower damage falls off linearly from <strong>600</strong> (range ≤ 5) down to <strong>150</strong> (range ≥ 20). A player can park a cheap <code>HEAL</code>-heavy tank at range 22 that heals 240 HP/tick: a naive Tower shoots it forever for 150 damage, dealing <strong>0 net damage</strong> while burning 10 energy/tick until your Towers run completely dry!</span>
+        </div>
+      </div>
+
+      <p>
+        In <a href="https://en.wikipedia.org/wiki/Game_theory" target="_blank" rel="noopener">game theory</a>, defense
+        is about <strong>cost asymmetry</strong>: never accept a negative-EV trade when an attacker tries to bait your
+        best-response rule. Our upgraded <code>selectTowerTarget()</code> in <code>src/economy/tower.ts</code> fixes
+        this in three steps:
+      </p>
+      <ol>
+        <li><strong>Compute exact combined Tower DPS</strong> across all stocked Towers using Screeps' real range falloff (<code>600 → 150</code>).</li>
+        <li><strong>Reject drain-bait:</strong> Compute <code>netDamage = totalTowerDamage − hostileHealPower</code>. If <code>netDamage ≤ 0</code>, hold fire—refuse the bad trade!</li>
+        <li><strong>Focus-fire healers first:</strong> Among killable targets, all Towers coordinate on the same target—prioritizing enemy healers (removing sustain first), then combat/dismantlers, then lowest HP to eliminate enemy DPS fastest.</li>
+      </ol>
+      <p>
+        When no hostiles are present, Towers fortify our Dinic's min-cut Ramparts using the exact same
+        <a href="./02-specialization-and-buffers.html">Schmitt-trigger hysteresis</a> (emergency save below <code>5k</code>
+        HP so fresh 1-HP Ramparts never decay to 0; steady fortification band <code>50k → 100k</code> HP once Storage
+        holds at least <code>10,000</code> energy).
+      </p>
+
+      <section class="backlinks">
+        <h2>Explore These Concepts Further</h2>
+        <div class="backlink-grid">
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Max-flow_min-cut_theorem" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Max-Flow Min-Cut Theorem ↗</div>
+            <div class="desc">Why maximum flow from Source to Sink equals the smallest separating cut.</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Dinic%27s_algorithm" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Dinic's Algorithm ↗</div>
+            <div class="desc">Level graphs + blocking flows achieving O(E √V) on unit-capacity networks.</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Vertex_separator" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Vertex Cuts &amp; Splitting ↗</div>
+            <div class="desc">Converting tile-blocking problems into standard edge-cut flow networks.</div>
+          </a>
+          <a class="backlink-card" href="https://en.wikipedia.org/wiki/Game_theory" target="_blank" rel="noopener">
+            <div class="title">Wikipedia: Game Theory ↗</div>
+            <div class="desc">Strategic interaction, best responses, and denying negative-EV traps like drain-baiting.</div>
+          </a>
+        </div>
+      </section>
+
+      <section class="backlinks">
+        <h2>Where This Lives in the Codebase</h2>
+        <div class="backlink-grid">
+          <div class="backlink-card">
+            <div class="title">Rust Dinic's Min-Cut Kernel</div>
+            <div class="desc"><code>crates/kernel/src/lib.rs</code> (<code>min_cut_ramparts</code>).</div>
+          </div>
+          <div class="backlink-card">
+            <div class="title">Planner &amp; Anti-Drain Towers</div>
+            <div class="desc"><code>src/room/planner.ts</code>, <code>src/economy/tower.ts</code>, <code>test/defense.test.ts</code>.</div>
+          </div>
+          <a class="backlink-card" href="./03-hub-and-spoke-logistics.html">
+            <div class="title">← Note 03: Dijkstra Highways, Storage &amp; Links</div>
+            <div class="desc">Revisit how we solved the RCL 4–5 transport bottleneck.</div>
+          </a>
+        </div>
+      </section>
+    </main>
+
+    <script type="module">
+      import initWasm, {
+        bfs_distances,
+        distance_transform,
+        min_cut_ramparts,
+      } from "./wasm/screeps_kernel.js";
+
+      const SIZE = 50;
+      const canvas = document.getElementById("bfs-canvas");
+      const ctx = canvas.getContext("2d");
+      const statusEl = document.getElementById("wasm-status");
+
+      let terrain = new Uint8Array(SIZE * SIZE);
+      let protectMask = new Uint8Array(SIZE * SIZE);
+      let ramparts = [];
+      let spawn = { x: 24, y: 33 };
+      let controller = { x: 41, y: 41 };
+      let sources = [
+        { x: 22, y: 19 },
+        { x: 3, y: 30 },
+      ];
+      let liveData = null;
+      let activeTool = "protect";
+      let painting = false;
+      let wasmReady = false;
+
+      function loadTerrain(data) {
+        for (let i = 0; i < SIZE * SIZE; i++) terrain[i] = Number(data.terrain[i]);
+        spawn = { ...data.spawn };
+        controller = { ...data.controller };
+        sources = data.sources.map((s) => ({ ...s }));
+      }
+
+      function paintBox(cx, cy, radius) {
+        for (let dy = -radius; dy <= radius; dy++) {
+          for (let dx = -radius; dx <= radius; dx++) {
+            const nx = cx + dx;
+            const ny = cy + dy;
+            if (nx <= 2 || ny <= 2 || nx >= SIZE - 3 || ny >= SIZE - 3) continue;
+            const idx = ny * SIZE + nx;
+            if ((terrain[idx] & 1) === 0) protectMask[idx] = 1;
+          }
+        }
+      }
+
+      function applyCorePreset(includeController) {
+        protectMask.fill(0);
+        // Protect core base around Spawn (covers Extensions, Storage, Towers + 3-tile anti-ranged buffer)
+        paintBox(spawn.x, spawn.y, 7);
+        if (includeController) {
+          paintBox(controller.x, controller.y, 3);
+        }
+      }
+
+      function countExitTiles() {
+        let n = 0;
+        for (let i = 0; i < SIZE; i++) {
+          if ((terrain[i] & 1) === 0) n++;
+          if ((terrain[49 * SIZE + i] & 1) === 0) n++;
+          if ((terrain[i * SIZE] & 1) === 0) n++;
+          if ((terrain[i * SIZE + 49] & 1) === 0) n++;
+        }
+        return n;
+      }
+
+      function recompute() {
+        if (!wasmReady) return;
+        const t0 = performance.now();
+        const packed = min_cut_ramparts(terrain, protectMask);
+        const elapsed = performance.now() - t0;
+
+        ramparts = [];
+        for (let i = 0; i + 1 < packed.length; i += 2) {
+          ramparts.push({ x: packed[i], y: packed[i + 1] });
+        }
+
+        const n = ramparts.length;
+        const exits = countExitTiles();
+        // Fortifying to 100k HP via Tower (~500 hits / 10 energy = 50 hits/e) -> 2,000e per rampart
+        const buildEnergy = n * 2000;
+        // Rampart decay: 300 hits / 100 ticks = 3 hits/tick -> ~0.06 e/t per rampart via Tower
+        const upkeep = n * 0.06;
+
+        document.getElementById("stat-ms").textContent = `${elapsed.toFixed(2)} ms`;
+        document.getElementById("stat-cut").textContent = `${n} ramparts`;
+        document.getElementById("stat-exits").textContent = `${exits} border tiles`;
+        document.getElementById("stat-energy").textContent = `${(buildEnergy / 1000).toFixed(0)}k energy`;
+        document.getElementById("stat-upkeep").textContent = `${upkeep.toFixed(2)} e/t`;
+
+        renderCanvas();
+      }
+
+      function renderCanvas() {
+        const cell = canvas.width / SIZE;
+        for (let y = 0; y < SIZE; y++) {
+          for (let x = 0; x < SIZE; x++) {
+            const idx = y * SIZE + x;
+            const v = terrain[idx];
+            if ((v & 1) !== 0) {
+              ctx.fillStyle = "#1e293b";
+            } else if (protectMask[idx] !== 0) {
+              ctx.fillStyle = "#bfdbfe";
+            } else if ((v & 2) !== 0) {
+              ctx.fillStyle = "#d9f99d";
+            } else {
+              ctx.fillStyle = "#f1f0eb";
+            }
+            ctx.fillRect(x * cell, y * cell, cell, cell);
+          }
+        }
+
+        // Exact Dinic's Min-Cut Ramparts (bright emerald)
+        ctx.fillStyle = "#16a34a";
+        ctx.strokeStyle = "#052e16";
+        ctx.lineWidth = 1.2;
+        for (const r of ramparts) {
+          ctx.fillRect(r.x * cell + 0.5, r.y * cell + 0.5, cell - 1, cell - 1);
+          ctx.strokeRect(r.x * cell + 0.5, r.y * cell + 0.5, cell - 1, cell - 1);
+        }
+
+        // Spawn, Controller, Sources
+        ctx.fillStyle = "#0f172a";
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.fillRect(spawn.x * cell + 1, spawn.y * cell + 1, cell - 2, cell - 2);
+        ctx.strokeRect(spawn.x * cell + 1, spawn.y * cell + 1, cell - 2, cell - 2);
+
+        ctx.fillStyle = "#7c3aed";
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc((controller.x + 0.5) * cell, (controller.y + 0.5) * cell, cell * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        for (const s of sources) {
+          const cx = (s.x + 0.5) * cell;
+          const cy = (s.y + 0.5) * cell;
+          const r = cell * 0.45;
+          ctx.fillStyle = "#facc15";
+          ctx.strokeStyle = "#78350f";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy - r);
+          ctx.lineTo(cx + r, cy);
+          ctx.lineTo(cx, cy + r);
+          ctx.lineTo(cx - r, cy);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      function tileFromEvent(e) {
+        const rect = canvas.getBoundingClientRect();
+        return {
+          x: Math.max(0, Math.min(SIZE - 1, Math.floor(((e.clientX - rect.left) / rect.width) * SIZE))),
+          y: Math.max(0, Math.min(SIZE - 1, Math.floor(((e.clientY - rect.top) / rect.height) * SIZE))),
+        };
+      }
+
+      function applyTool(x, y) {
+        if (activeTool === "protect") {
+          paintBox(x, y, 1);
+        } else if (activeTool === "unprotect") {
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = x + dx;
+              const ny = y + dy;
+              if (nx >= 0 && ny >= 0 && nx < SIZE && ny < SIZE) protectMask[ny * SIZE + nx] = 0;
+            }
+          }
+        } else if (activeTool === "wall") {
+          terrain[y * SIZE + x] = 1;
+          protectMask[y * SIZE + x] = 0;
+        }
+        recompute();
+      }
+
+      canvas.addEventListener("pointerdown", (e) => {
+        painting = true;
+        canvas.setPointerCapture(e.pointerId);
+        const { x, y } = tileFromEvent(e);
+        applyTool(x, y);
+      });
+      canvas.addEventListener("pointermove", (e) => {
+        if (!painting) return;
+        const { x, y } = tileFromEvent(e);
+        applyTool(x, y);
+      });
+      canvas.addEventListener("pointerup", () => {
+        painting = false;
+      });
+
+      document.querySelectorAll("button.tool[data-tool]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("button.tool[data-tool]").forEach((b) => b.classList.remove("active"));
+          btn.classList.add("active");
+          activeTool = btn.dataset.tool;
+        });
+      });
+
+      document.getElementById("btn-preset-core").addEventListener("click", () => {
+        if (liveData) loadTerrain(liveData);
+        applyCorePreset(false);
+        recompute();
+      });
+
+      document.getElementById("btn-preset-ctrl").addEventListener("click", () => {
+        if (liveData) loadTerrain(liveData);
+        applyCorePreset(true);
+        recompute();
+      });
+
+      try {
+        const [res] = await Promise.all([fetch("./data/e57s45.json"), initWasm()]);
+        if (res.ok) {
+          liveData = await res.json();
+          loadTerrain(liveData);
+          applyCorePreset(false);
+        }
+        wasmReady = true;
+        statusEl.textContent = "screeps_kernel.wasm live";
+        recompute();
+      } catch (err) {
+        statusEl.className = "status-err";
+        statusEl.textContent = `WASM failed (serve via "mise run docs"): ${err.message}`;
+      }
+    </script>
+  </body>
+</html>
